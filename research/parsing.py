@@ -1,0 +1,1131 @@
+"""页面解析：列表 OCR 聚类、详情 XML/Intent 解析、规格选项合法性校验。
+
+只做纯解析，不触碰设备与数据库；原始证据由调用方先落库再进入这里。
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from difflib import SequenceMatcher
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from . import util
+
+# 店铺/列表/详情固定词
+SORT_WORDS = ('综合', '销量', '上新', '价格', '尺码')
+NAV_WORDS = ('首页', '宝贝', '直播', '新品', '会员', '导购', '客服')
+LIST_END_RE = re.compile(r'没有更多了|没有更多|已经到底|到底了|全部加载完|已加载全部|到底啦')
+LIST_TOTAL_RE = re.compile(r'(?:全部宝贝|宝贝)\s*[（(]?\s*(\d+)\s*[）)]?')
+ITEMS_RE = re.compile(r'[¥￥]\s*([0-9０-９]{1,7}(?:[.．][0-9０-９]{1,2})?)')
+SALES_FIND_RE = re.compile(r'(?:已售|月销|已卖|销量)\s*[0-9.万千wW+]+[件人]?|[0-9.万千+]+\s*人付款')
+REAL_SALES_RE = re.compile(r'(?:全网热销|热销|已售|月销|已卖|销量)\s*[0-9.万千wW+]+[件人]?|[0-9.万千+]+\s*人付款')
+REVIEW_ENTRY_RE = re.compile(r'(?:评价|评论)[·.]?\s*\d+(?:\.\d+)?\s*[万wW]?\s*\+?')
+DETAIL_ID_RE = re.compile(r'(?:商品ID|商品id|宝贝ID|itemId|item_id)\s*[:：]?\s*(\d{5,24})')
+ARTICLE_RE = re.compile(r'货号\s*[:：]?\s*([A-Za-z0-9\-_]{2,40})')
+DISCOUNT_RE = re.compile(
+    r'官方立减|立减|满\s*\d+\s*减|跨店|优惠券|券后|直降|补贴|淘金币|红包|多件|第.件|折扣|'
+    r'(?<![\d.])\d+(?:\.\d+)?\s*折(?!扣)')
+PROMO_RE = re.compile(
+    r'双旦|双12|双十一|双11|礼遇|大促|狂欢|爆款|榜单|热销榜|热卖榜|TOP|第\d+名|官方立减|立减|满减|补贴|包邮|'
+    r'运费险|顺丰|直邮|发货|入会|无门槛|领券|领\d|券|直降|折扣|下单|活动|距结束|开抢|时间|限量|限时|'
+    r'赠|秒杀|抢购|预售|已补|加购|收藏|好评|返现|会员|积分|新人|到手|降价|全店|折起|'
+    r'人已买|已售|月销|已卖|销量|回头客|人付款|人逛|人关注|人种草|分享|复购|'
+    r'本店|本周|近\d+天|近半年|近一年|近30天|小时|天内|元起|元无门槛|两件|多件|更优惠|任选|组合装|搭配|'
+    r'部分品|官方立.|立[减臧滅]|热钅肖|钅肖|近期热|送运|运.{0,2}险|全网低价|低价', re.I)
+TITLE_HINT_RE = re.compile(
+    r'龙牙|dragon\s*tooth|helikon|he[l1i]+k[o0]n|赫利[肯啃]|爱默生|emerson|突鹰|马格南|magnum|卡伦西亚|carinthia|'
+    r'kidon|5\.11|探路者|凯乐石|始祖鸟|北面|哥伦比亚|骆驼|迪卡侬|狼爪|三夫|salewa|toread|kailas|'
+    r'衣|裤|衫|裙|鞋|靴|包|袋|帽|手套|袜|腰带|围巾|面罩|护具|背心|内衣|打底|马甲|外套|夹克|羽绒|棉服|棉衣|'
+    r'卫衣|T恤|POLO|衬衫|西[服装]|大衣|风衣|头灯|水壶|水杯|手电|帐篷|睡袋|眼镜|墨镜|毛巾|'
+    r'刀|钳|伞|徽章|贴纸', re.I)
+BAD_TITLE_CHARS = re.compile(r'[《》丿、@\[\]{}]|^[^\u4e00-\u9fffA-Za-z]+$')
+
+BRAND_ALIASES = {
+    '龙牙': ('龙牙', 'dragon tooth', 'dragontooth'),
+    'helikon-tex': ('helikon', 'helikon-tex', 'helikon tex', '赫利肯', '赫利肯-tex'),
+}
+OTHER_BRANDS = (
+    '爱默生', 'emerson', '探路者', 'toread', '凯乐石', 'kailas', '始祖鸟', 'arcteryx',
+    '北面', 'thenorthface', '哥伦比亚', 'columbia', '骆驼', 'camel', '迪卡侬', 'decathlon',
+    '狼爪', 'jackwolfskin', '5.11', '马格南', 'magnum', '卡伦西亚', 'carinthia', '突鹰',
+    '三夫', 'salewa', '沙乐华', '萨洛蒙', 'salomon', '迈乐', 'merrell', '耐克', 'nike',
+    '阿迪达斯', 'adidas', '优衣库', 'uniqlo', '小米', '华为',
+    '龙牙', 'dragon tooth', 'helikon', 'helikon-tex', '赫利肯',
+)
+KNOWN_DIMS = ('颜色', '尺码', '款式', '版型', '裤长', '规格', '型号', '套装', '包规', '材质')
+DIM_ALIASES = {
+    '颜色分类': '颜色', '颜色': '颜色',
+    '尺码': '尺码',
+    '商品款式': '款式', '款式分类': '款式', '款式': '款式',
+    '版型': '版型', '裤长': '裤长', '规格': '规格', '型号': '型号',
+    '套装': '套装', '包规': '包规', '材质': '材质',
+}
+DIM_HEADER_RE = re.compile(
+    r'^(?P<name>颜色(?:分类)?|尺码|商品款式|款式(?:分类)?|版型|裤长|规格|型号|套装|包规|材质)'
+    r'(?:\s*[（(]\s*(?P<count>\d+)\s*[）)])?$')
+NOISE_LABEL_RE = re.compile(
+    r'区别概览|区别速览|速览|千人加|万人加购|万人加|人加购|人已买|近期热销|近期热|回头客|'
+    r'热销榜|热卖榜|好评榜|好评如潮|榜单|买家认为|尺码推荐|推荐\s*\d|创建档案|'
+    r'加入购物车|找相似|领券购买|立即购买|结算|全选|列表|大图|已选|缺货|到货提醒|'
+    r'^买家|^\d+%|%买家|购买习惯|尺码助手|客服|收藏|关注|评价|宝贝|详情|推荐|'
+    r'^[¥￥\d.]+$|^[0-9.]+%?$')
+SIZE_CODE_RE = re.compile(r'^(?P<code>\d{2,3}/\d{2,3}[A-Za-z]?)(?:[（(].*[）)])?$')
+SIZE_ANY_RE = re.compile(r'\d{2,3}/\d{2,3}[A-Za-z]?')
+SIZE_LETTERS = {'XXXS', 'XXS', 'XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL', '4XL', '5XL',
+                '6XL', '均码', 'F', '加大码', '中码', '大码', '小码'}
+
+
+# ---------------------------------------------------------------------------
+# Intent / 店铺 / 品牌
+# ---------------------------------------------------------------------------
+
+def _raw_query_value(query: str, key: str) -> str:
+    for part in (query or '').split('&'):
+        if '=' not in part:
+            continue
+        k, v = part.split('=', 1)
+        if k == key or unquote(k) == key:
+            return v
+    return ''
+
+
+def parse_shop_intent(intent: str) -> dict[str, str]:
+    dec = unquote(intent or '')
+    out = {'shop_id': '', 'seller_id': ''}
+    for key, target in (('shopId', 'shop_id'), ('shop_id', 'shop_id'),
+                        ('sellerId', 'seller_id'), ('seller_id', 'seller_id')):
+        m = re.search(key + r'=(\d{3,24})', dec)
+        if m and not out[target]:
+            out[target] = m.group(1)
+    return out
+
+
+def parse_detail_intent(intent: str) -> dict[str, str]:
+    """解析详情页 Intent 中公开链接参数（查询串只解码一次）。"""
+    out = {'item_id': '', 'title': '', 'title_raw': '', 'title_decoded_once': '',
+           'price': '', 'seller_id': '', 'sku_id': '', 'url': '', 'pic_path': ''}
+    m = re.search(r'\bdat=(\S+)', intent or '')
+    if not m:
+        return out
+    url = m.group(1)
+    out['url'] = url[:500]
+    if '?' not in url:
+        return out
+    query = urlsplit(url).query
+    q = parse_qs(query, keep_blank_values=True)
+
+    def first(key: str) -> str:
+        vals = q.get(key) or []
+        return (vals[0] or '').strip() if vals else ''
+
+    item_id = first('id') or first('itemId') or first('item_id')
+    if re.fullmatch(r'\d{5,24}', item_id or ''):
+        out['item_id'] = item_id
+    out['title_raw'] = _raw_query_value(query, 'title')
+    out['title'] = first('title')
+    out['title_decoded_once'] = out['title']
+    out['price'] = first('price')[:60]
+    sku = first('skuId') or first('sku_id')
+    if re.fullmatch(r'\d{5,24}', sku or ''):
+        out['sku_id'] = sku
+    pic = first('pic_path')
+    out['pic_path'] = pic[:400]
+    ms = re.search(r'/(\d{5,20})/', pic) or re.search(r'!!(\d{5,20})(?:-|\.|_)', pic)
+    if ms:
+        out['seller_id'] = ms.group(1)
+    return out
+
+
+def target_brand_aliases(brand: str) -> tuple[str, ...]:
+    b = (brand or '').strip().lower()
+    if b in BRAND_ALIASES:
+        return BRAND_ALIASES[b]
+    return (b,) if b else ()
+
+
+def classify_brand(title: str, shop: dict) -> tuple[str, str]:
+    """返回 (target|other|unknown, 证据说明)。"""
+    t = (title or '').lower()
+    if not t:
+        return 'unknown', ''
+    for alias in target_brand_aliases(shop.get('brand_target', '')):
+        if alias and alias.lower() in t:
+            return 'target', f'标题命中目标品牌词：{alias}'
+    for bw in OTHER_BRANDS:
+        if bw.lower() in t:
+            # 目标品牌词优先，已在上面检查
+            return 'other', f'标题命中其他品牌词：{bw}'
+    return 'unknown', '标题未见品牌词'
+
+
+# ---------------------------------------------------------------------------
+# 列表 OCR
+# ---------------------------------------------------------------------------
+
+def _nfkc(s: str) -> str:
+    return util.nfkc(s)
+
+
+def _clean_line(s: str) -> str:
+    return re.sub(r'^[.．·•,，:;；\-—_~]+|[.．·•,，:;；\-—_~]+$', '', util.compact(s)).strip()
+
+
+def list_geometry(lines, height: int = 2400) -> tuple[int, int]:
+    sort_bottom = 0
+    for ln in lines:
+        if ln.cy > 1100:
+            continue
+        c = util.compact(ln.text)
+        if any(w in c for w in SORT_WORDS) and len(c) <= 12:
+            sort_bottom = max(sort_bottom, ln.y2)
+    top = (sort_bottom + 80) if sort_bottom else 880
+    nav_top = 0
+    for ln in lines:
+        if ln.cy < height * 0.85:
+            continue
+        if util.compact(ln.text) in NAV_WORDS:
+            nav_top = ln.y if nav_top == 0 else min(nav_top, ln.y)
+    bottom = (nav_top - 40) if nav_top else (height - 250)
+    return top, bottom
+
+
+def is_title_candidate(text: str) -> bool:
+    c = util.compact(text)
+    if len(c) < 4 or len(c) > 80:
+        return False
+    if not re.search(r'[\u4e00-\u9fffA-Za-z]{3}', c):
+        return False
+    if BAD_TITLE_CHARS.search(c):
+        return False
+    if re.fullmatch(r'[〖【\[(（].{1,12}[〗】\])）]', c):
+        return False
+    if ITEMS_RE.search(c) or c.startswith(('¥', '￥')):
+        return False
+    if PROMO_RE.search(c):
+        return False
+    if not TITLE_HINT_RE.search(c):
+        return False
+    if re.fullmatch(r'[0-9A-Za-z+/%.\-]+', c) and not re.search(r'[A-Za-z]{4,}', c):
+        return False
+    return True
+
+
+def is_list_ocr(lines) -> bool:
+    sort_hits = 0
+    price_hits = 0
+    for ln in lines or []:
+        c = util.compact(ln.text)
+        if ln.cy < 1100 and any(w in c for w in SORT_WORDS) and len(c) <= 12:
+            sort_hits += 1
+        if ITEMS_RE.search(c):
+            price_hits += 1
+    return sort_hits >= 2 and price_hits >= 1
+
+
+def list_end_marker(lines) -> bool:
+    joined = ' '.join(util.compact(ln.text) for ln in lines or [])
+    return bool(LIST_END_RE.search(joined))
+
+
+def parse_total_ocr(lines) -> tuple[str, int | None]:
+    for ln in lines or []:
+        c = util.compact(ln.text)
+        m = LIST_TOTAL_RE.search(c)
+        if m:
+            return c, int(m.group(1))
+    return '', None
+
+
+def list_signature(lines) -> str:
+    items = sorted((ln for ln in lines or [] if ln.cy > 110), key=lambda n: (n.y, n.x))
+    return '\x1f'.join(f'{util.compact(ln.text)}@{ln.x},{ln.y}' for ln in items)
+
+
+def extract_list_cards(lines, shop: dict, width: int = 1080, height: int = 2400) -> tuple[list[dict], int]:
+    """从列表截图 OCR 行聚类出卡片（双列，标题在价格上方，销量同行/邻近）。"""
+    top, bottom = list_geometry(lines, height)
+    col_mid = width // 2
+    cols: dict[int, list] = {0: [], 1: []}
+    for ln in lines or []:
+        if ln.cy < top or ln.cy > bottom:
+            continue
+        if ln.h < 10 or ln.w < 8:
+            continue
+        cols[0 if ln.cx < col_mid else 1].append(ln)
+    cards: list[dict] = []
+    unrecognized = 0
+    seen_fp: dict[str, int] = {}
+    for col, items in cols.items():
+        items.sort(key=lambda n: (n.y, n.x))
+        price_lines = [ln for ln in items if ITEMS_RE.search(_nfkc(ln.compact()))]
+        for pl in price_lines:
+            parsed_price = util.parse_list_price_line(pl.text)
+            if not parsed_price:
+                continue
+            cents = parsed_price['cents']
+            label = parsed_price['label']
+            pl_c = _nfkc(pl.compact())
+            cands = []
+            for ln in items:
+                if ln is pl:
+                    continue
+                if not (pl.cy - 250 <= ln.cy <= pl.cy - 15):
+                    continue
+                c = _clean_line(ln.text)
+                if is_title_candidate(c):
+                    cands.append((ln, c))
+            if not cands:
+                unrecognized += 1
+                continue
+            cands.sort(key=lambda x: (x[0].cy, x[0].x))
+            tl, title = cands[0]
+            sales = ''
+            ms = SALES_FIND_RE.search(pl_c)
+            if ms:
+                sales = util.compact(ms.group(0))
+            else:
+                for ln in items:
+                    if pl.cy - 100 <= ln.cy <= pl.cy + 5:
+                        m2 = SALES_FIND_RE.search(ln.compact())
+                        if m2:
+                            sales = util.compact(m2.group(0))
+                            break
+            extras: list[str] = []
+            rank = ''
+            for ln in items:
+                if pl.cy + 5 < ln.cy <= pl.cy + 130:
+                    ec = _clean_line(ln.text)
+                    if len(ec) <= 40 and re.search(r'官方立减|立减|满\d+减|券后|直降|补贴|折扣|赠|折', ec):
+                        extras.append(ec)
+            for ln in items:
+                if pl.cy - 250 <= ln.cy <= pl.cy - 15:
+                    ec = _clean_line(ln.text)
+                    if re.search(r'本店.*第\d+名|热销第\d+名|热卖榜|热销榜', ec):
+                        rank = ec
+                        break
+            col_tag = 'L' if col == 0 else 'R'
+            sig = '|'.join((util.norm_label(title), str(cents), util.norm_label(sales),
+                            util.norm_label(rank), util.norm_label(extras[0] if extras else '')))
+            fp = hashlib.sha1(sig.encode('utf-8')).hexdigest()[:12]
+            base_key = 'fp:' + fp
+            seen_fp[base_key] = seen_fp.get(base_key, 0) + 1
+            occurrence = seen_fp[base_key]
+            key = base_key if occurrence == 1 else f'{base_key}#{occurrence}'
+            brand_state, brand_ev = classify_brand(title, shop)
+            raw_lines = []
+            for ln in sorted(items, key=lambda n: (n.y, n.x)):
+                if pl.cy - 320 <= ln.cy <= pl.cy + 140:
+                    raw_lines.append({'text': ln.text, 'compact': util.compact(ln.text),
+                                      'x': ln.x, 'y': ln.y, 'w': ln.w, 'h': ln.h})
+            cards.append({
+                'card_key': key, 'occurrence': occurrence, 'col': col_tag,
+                'title_raw': title, 'price_text': parsed_price['text'],
+                'price_label': label, 'price_cents': cents, 'sales_raw': sales,
+                'extras': extras[:6], 'rank_raw': rank,
+                'brand_hint': brand_state, 'brand_evidence': brand_ev,
+                'tap_x': int(tl.cx), 'tap_y': int(tl.cy),
+                'raw_lines': raw_lines[:80],
+                'raw_candidates': [
+                    {'text': ln.text, 'compact': util.compact(ln.text), 'x': ln.x, 'y': ln.y}
+                    for ln in items if pl.cy - 390 <= ln.cy <= pl.cy - 15
+                    and len(util.compact(ln.text)) >= 3][:30],
+            })
+    return cards, unrecognized
+
+
+def list_advanced(before_lines, cand_lines, shop: dict | None = None) -> bool:
+    """滑动后是否真正前进：仅认新卡标题或新出现末页标记，忽略 OCR 抖动与促销动态。"""
+    if list_end_marker(cand_lines) and not list_end_marker(before_lines):
+        return True
+    shop = shop or {'brand_target': ''}
+    before_cards, _ = extract_list_cards(before_lines, shop)
+    cand_cards, _ = extract_list_cards(cand_lines, shop)
+    if not before_cards or not cand_cards:
+        return False
+    before_norms = [util.norm_label(c['title_raw']) for c in before_cards]
+    for c in cand_cards:
+        norm = util.norm_label(c['title_raw'])
+        if not any(norm == b or SequenceMatcher(None, norm, b).ratio() >= 0.86
+                   for b in before_norms if b):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 详情页
+# ---------------------------------------------------------------------------
+
+def _node_entry(node) -> dict:
+    return {'text': getattr(node, 'text', '') or '',
+            'desc': getattr(node, 'desc', '') or '',
+            'raw_text': getattr(node, 'raw_text', getattr(node, 'text', '')) or '',
+            'raw_desc': getattr(node, 'raw_desc', getattr(node, 'desc', '')) or '',
+            'bounds': list(node.bounds) if getattr(node, 'bounds', None) else None}
+
+
+def _title_candidates(ui, shop_name: str) -> list[tuple[Any, str]]:
+    out: list[tuple[Any, str]] = []
+    for n in getattr(ui, 'taobao', []):
+        raws = [x for x in (getattr(n, 'raw_text', ''), getattr(n, 'raw_desc', '')) if x and x.strip()]
+        if not raws:
+            continue
+        text = raws[0].strip()
+        if text == shop_name or len(text) < 5 or len(text) > 220:
+            continue
+        if re.search(r'[¥￥]|已售|全网热销|月销|人付款|评价|评论|货号|优惠|立减|满\d+减|'
+                     r'确认领取|领取|领券|开通|去开通|一单回本|88VIP|查看优惠', text):
+            continue
+        if not re.search(r'[\u4e00-\u9fffA-Za-z]{3}', text):
+            continue
+        out.append((n, text))
+    return out
+
+
+def _titles_compatible(a: str, b: str) -> bool:
+    na, nb = util.norm_label(a), util.norm_label(b)
+    if not na or not nb:
+        return False
+    if na in nb or nb in na:
+        return True
+    return SequenceMatcher(None, na, nb).ratio() >= 0.82
+
+
+def collect_detail_evidence(ui, intent: dict, card: dict | None, shop: dict) -> dict[str, Any]:
+    """白名单收集详情页原始节点文本与 Intent 参数（解析前调用、不含整页/账号信息）。"""
+    title_nodes: list[dict] = []
+    price_nodes: list[dict] = []
+    sales_nodes: list[dict] = []
+    spec_nodes: list[dict] = []
+    discount_nodes: list[dict] = []
+    review_nodes: list[dict] = []
+    attribute_nodes: list[dict] = []
+    shop_nodes: list[dict] = []
+    title_candidates: list[str] = []
+
+    def add(lst: list, node, cap: int) -> None:
+        if len(lst) < cap:
+            lst.append(_node_entry(node))
+
+    shop_norm = util.norm_label(shop.get('name', ''))
+    for n in getattr(ui, 'taobao', []):
+        raws = [x for x in (getattr(n, 'raw_text', ''), getattr(n, 'raw_desc', '')) if x and x.strip()]
+        if not raws:
+            continue
+        joined = ' '.join(raws)
+        stripped = joined.strip()
+        c = util.compact(stripped)
+        if shop_norm and shop_norm in util.norm_label(stripped) and len(c) <= 60:
+            add(shop_nodes, n, 10)
+        if (len(stripped) >= 4 and len(stripped) <= 220 and re.search(r'[\u4e00-\u9fffA-Za-z]', stripped)
+                and not ITEMS_RE.search(_nfkc(stripped)) and not REAL_SALES_RE.search(stripped)
+                and not re.search(r'优惠|立减|满\d+减|已售|评价|评论', stripped)):
+            add(title_nodes, n, 80)
+            title_candidates.append(stripped)
+        if re.search(r'[¥￥]|优惠后|优惠前|补贴后|券后|到手价|立减|满\d+减|折扣|预计到手', joined):
+            add(price_nodes, n, 120)
+        if re.search(r'已售|全网热销|月销|已卖|销量|人付款', joined):
+            add(sales_nodes, n, 40)
+        if re.search(r'已选|选择规格|选择颜色|选择尺码|颜色|尺码|规格|型号|款式|版型|裤长|包规|加入购物车|领券购买|立即购买', joined):
+            add(spec_nodes, n, 80)
+        if re.search(r'优惠|立减|满\s*\d+\s*减|补贴|券|红包|淘金币|折扣|赠', joined):
+            add(discount_nodes, n, 80)
+        if REVIEW_ENTRY_RE.search(c):
+            add(review_nodes, n, 20)
+        if re.search(r'货号|型号|材质|面料|功能|品牌|系列|适用|厚度|里料|填充', joined):
+            add(attribute_nodes, n, 60)
+    intent_title = (intent.get('title_decoded_once') or intent.get('title') or '').strip()
+    return {
+        'source': 'detail_ui_xml_and_intent_whitelist',
+        'collected_before_parse': True,
+        'intent_whitelist': {
+            'item_id': intent.get('item_id') or '',
+            'title_raw': intent.get('title_raw') or '',
+            'title_decoded_once': intent_title,
+            'price': intent.get('price') or '',
+            'sku_id': intent.get('sku_id') or '',
+            'seller_id': intent.get('seller_id') or '',
+            'pic_path': intent.get('pic_path') or '',
+        },
+        'title_nodes_raw': title_nodes,
+        'title_candidates_raw': title_candidates[:120],
+        'price_nodes_raw': price_nodes,
+        'sales_nodes_raw': sales_nodes,
+        'spec_nodes_raw': spec_nodes,
+        'discount_nodes_raw': discount_nodes,
+        'review_entry_nodes_raw': review_nodes,
+        'attribute_nodes_raw': attribute_nodes,
+        'shop_nodes_raw': shop_nodes,
+        'note': '仅白名单商品字段原文；不保存完整 Intent/账号/凭据/整屏内容',
+    }
+
+
+def parse_detail(ui, intent: dict, card: dict | None, shop: dict, *, direct: bool = False,
+                 direct_shop_verified: bool = False) -> dict[str, Any]:
+    """解析详情页并给出身份判定；不写库。
+
+    direct=True 仅用于“定向商品直连详情”模式：Intent 可能只有商品 ID（无列表卡、无 Intent title），
+    页面标题以详情页 UI 节点中“最长候选”为准；店铺身份需由 direct_shop_verified=True 证明
+    （详情页“店铺”按钮进入的店铺页 OCR/UI 匹配配置店铺名或 shopId/sellerId）。
+    """
+    lines = list(getattr(ui, 'words', lambda: [])())
+    joined = ' '.join(lines)
+    shop_name = shop.get('name', '')
+    cands = _title_candidates(ui, shop_name)
+    intent_title = (intent.get('title_decoded_once') or intent.get('title') or '').strip()
+    title_source = 'intent_title'
+    title_ui = ''
+    page_title_matches = False
+    if intent_title:
+        title_full = intent_title
+        for _, t in cands:
+            if _titles_compatible(t, intent_title):
+                title_ui = t
+                page_title_matches = True
+                break
+        if not title_ui and cands:
+            title_ui = cands[0][1]
+    else:
+        best, best_score = '', -1.0
+        for _, t in cands:
+            score = SequenceMatcher(None, util.norm_label(card.get('title_raw', '') if card else ''),
+                                    util.norm_label(t)).ratio()
+            if score > best_score:
+                best, best_score = t, score
+        if direct and cands:
+            # 无 Intent/列表卡标题时：取最长的标题候选（已过滤优惠券/按钮/价格/销量文案）
+            best = max((t for _, t in cands), key=lambda t: len(util.norm_label(t)), default=best)
+        title_full = best or (card.get('title_raw', '') if card else '')
+        title_ui = best
+        title_source = 'ui_title' if best else 'card_title'
+        if direct:
+            page_title_matches = bool(best) and len(util.norm_label(best)) >= 6
+        else:
+            page_title_matches = bool(best) and best_score >= 0.75
+    list_title = (card or {}).get('title_raw', '')
+    title_matches_list = _titles_compatible(list_title, title_full) if list_title else True
+    title_quality = 'full_intent_title' if title_source == 'intent_title' else (
+        'page_title' if title_source == 'ui_title' else 'list_only')
+    # 标题区域截图 bounds：优先与 intent 标题匹配的节点
+    title_bounds = None
+    for n, t in cands:
+        if _titles_compatible(t, title_full) and getattr(n, 'bounds', None):
+            title_bounds = tuple(n.bounds)
+            break
+    if title_bounds is None and cands and getattr(cands[0][0], 'bounds', None):
+        title_bounds = tuple(cands[0][0].bounds)
+
+    # 商品 ID
+    intent_item = (intent.get('item_id') or '').strip()
+    page_ids = list(dict.fromkeys(DETAIL_ID_RE.findall(joined)))
+    id_conflict = False
+    if intent_item:
+        item_id = intent_item
+        if page_ids and intent_item not in page_ids:
+            id_conflict = True
+        if len(page_ids) > 1:
+            id_conflict = True
+        if card and card.get('item_id') and card['item_id'] != intent_item:
+            id_conflict = True
+    elif page_ids:
+        item_id = page_ids[0]
+        if len(page_ids) > 1:
+            id_conflict = True
+    else:
+        item_id = ''
+    if not re.fullmatch(r'\d{5,24}', item_id or ''):
+        item_id = ''
+
+    # 店铺/卖家核对
+    seller_id = (intent.get('seller_id') or '').strip()
+    shop_name_ui = shop_name and util.norm_label(shop_name) in util.norm_label(joined)
+    if shop_name_ui is False and shop_name:
+        # 节点 desc 也可能含店名
+        shop_name_ui = any(util.norm_label(shop_name) in util.norm_label(l) for l in lines)
+    if shop.get('seller_id'):
+        shop_identity_ok = bool(seller_id and str(seller_id) == str(shop['seller_id']))
+        seller_mismatch = bool(seller_id and str(seller_id) != str(shop['seller_id']))
+        if direct and direct_shop_verified and not seller_id and not seller_mismatch:
+            # 定向模式：详情页“店铺”按钮进入的店铺页已核对配置店铺；明确在原始证据中记录该来源
+            shop_identity_ok = True
+            seller_id = str(shop.get('seller_id') or '')
+        elif direct and direct_shop_verified and seller_mismatch:
+            shop_identity_ok = False
+    else:
+        shop_identity_ok = False
+        seller_mismatch = False
+    if card and card.get('item_id') and item_id and card['item_id'] != item_id:
+        id_conflict = True
+
+    # 品牌
+    target_brand_state, target_ev = classify_brand(title_full, shop)
+    list_brand_state, list_ev = classify_brand(list_title, shop) if list_title else ('unknown', '')
+    brand_state, brand_evidence = target_brand_state, target_ev
+    if brand_state == 'unknown' and list_brand_state != 'unknown':
+        brand_state, brand_evidence = list_brand_state, list_ev
+
+    prices = util.extract_price_entries(lines)
+    display = util.candidate_main_price(prices)
+    sales_raw = ''
+    for line in lines:
+        m = REAL_SALES_RE.search(util.nfkc(line))
+        if m:
+            sales_raw = m.group(0).strip()[:80]
+            break
+    review_entry = ''
+    for line in lines:
+        c = util.compact(line)
+        m = REVIEW_ENTRY_RE.search(c)
+        if m:
+            review_entry = m.group(0)
+            break
+    discounts: list[str] = []
+    for line in lines:
+        t = line.strip()
+        if t == title_full or len(t) > 50 or len(t) < 2:
+            continue
+        if re.search(r'确认领取|领取|开通|去开通|查看优惠|88VIP|一单回本|大额商品', t):
+            continue
+        if DISCOUNT_RE.search(t) and t not in discounts:
+            discounts.append(t)
+        if len(discounts) >= 8:
+            break
+    am = ARTICLE_RE.search(joined)
+    article_no = am.group(1).strip() if am else ''
+    attributes: list[str] = []
+    attr_re = re.compile(r'^(?:货号|型号|材质|面料|功能|品牌|系列|适用场景|适用季节|厚度|里料|填充物|版型|工艺)\s*[:：]')
+    for line in lines:
+        t = util.compact(line)
+        if attr_re.match(t) and 3 <= len(t) <= 80 and t not in attributes:
+            attributes.append(t)
+        elif re.match(r'^货号\s*[:：]?', t) and t not in attributes:
+            attributes.append(t)
+    sku_hints: list[str] = []
+    for line in lines:
+        t = util.compact(line)
+        if re.match(r'^(?:已选|选择规格|选择颜色|选择尺码)', t) and len(t) <= 80 and t not in sku_hints:
+            sku_hints.append(t)
+    review_entry = review_entry
+    # 身份状态
+    reasons: list[str] = []
+    if id_conflict:
+        reasons.append('商品ID与页面/列表冲突')
+    if seller_mismatch:
+        reasons.append('详情卖家ID与店铺配置不一致')
+    if not shop_identity_ok and not seller_mismatch:
+        reasons.append('未取得与店铺配置一致的卖家ID证据')
+    if not item_id:
+        reasons.append('未识别商品ID')
+    if not page_title_matches:
+        reasons.append('页面标题未能与 Intent 标题核对')
+    if not title_matches_list and list_title:
+        reasons.append('详情标题与列表标题不一致')
+    if brand_state == 'other':
+        reasons.append('命中其他品牌：' + brand_evidence)
+    if id_conflict or seller_mismatch:
+        identity_status = 'conflict'
+    elif brand_state == 'other':
+        identity_status = 'other_brand'
+    elif (item_id and shop_identity_ok and page_title_matches
+          and title_matches_list and brand_state == 'target'):
+        identity_status = 'verified'
+    elif (item_id and shop_identity_ok and page_title_matches and title_matches_list
+          and brand_state == 'unknown' and shop.get('brand_policy') == 'official'):
+        identity_status = 'verified'
+        brand_evidence = '官方旗舰店策略（Owner 指定）+ 店铺身份已核实；标题未见其他品牌词'
+        reasons = []
+    else:
+        identity_status = 'pending'
+        if brand_state == 'unknown':
+            reasons.append('品牌归属不明，进入身份核实')
+    if identity_status == 'verified':
+        reasons = []
+    return {
+        'item_id': item_id,
+        'intent_item_id': intent_item,
+        'page_item_ids': page_ids,
+        'identity_status': identity_status,
+        'identity_reasons': reasons,
+        'brand_state': brand_state,
+        'brand_evidence': brand_evidence,
+        'seller_id': seller_id,
+        'shop_identity_ok': shop_identity_ok,
+        'shop_name_ui': bool(shop_name_ui),
+        'title_full': title_full,
+        'title_intent_raw': intent.get('title_raw') or '',
+        'title_source': title_source,
+        'title_ui': title_ui,
+        'title_quality': title_quality,
+        'title_page_matches_intent': page_title_matches,
+        'title_matches_list': title_matches_list,
+        'title_bounds': title_bounds,
+        'prices': prices,
+        'display_price_cents': display['cents'] if display else None,
+        'display_price_label': display['label'] if display else None,
+        'sales_raw': sales_raw,
+        'review_entry_raw': review_entry,
+        'discounts': discounts,
+        'attributes': attributes,
+        'article_no': article_no,
+        'sku_hint': '；'.join(sku_hints[:4]),
+        'image_ref': (intent.get('pic_path') or '')[:400],
+        'raw_title_nodes': len(cands),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 详情页有限滚动补采（评价数量/页面参数/详情图文卖点原文）
+# ---------------------------------------------------------------------------
+REVIEW_COUNT_RE = re.compile(r'评价\s*[·.．:：]?\s*(?P<count>[0-9]+(?:\.[0-9]+)?\s*[万千百]?\+?)')
+REVIEW_DETAIL_RE = re.compile(r'近\s*\d+\s*个月好评率|好评率\s*\d+(?:\.\d+)?%')
+DETAIL_ATTR_RE = re.compile(
+    r'^(?P<key>品牌|货号|型号|系列|面料|材质|成分|功能|适用季节|上市年份|产地|版型|厚度|工艺|洗涤方式)'
+    r'\s*[:：]\s*(?P<val>.{1,60})$')
+DETAIL_SELLING_RE = re.compile(
+    r'℃|单穿|套穿|温区|适穿季节|区别速览|区别概览|摇粒绒|抓绒|软壳休闲裤|软壳战术裤'
+    r'|直筒/修身|春、秋、冬|防风|防泼|耐磨|弹力|保暖')
+
+
+def parse_detail_scroll_extras(ui_words: list[str], ocr_lines: list[str]) -> dict:
+    """从详情页有限滚动后的 UI/OCR 文本提取 L1 可复核字段。
+
+    - 评价数量：取 UI 节点“评价·1万+,查看全部”或 OCR “评价．1万+近5个月好评率…”；
+    - 商品参数：仅接受“键：值”结构化行（如 品牌：龙牙、材质：棉），不猜测；
+    - 详情图文卖点：仅保留含强特征词（温区/单穿/套穿/区别速览等）的 OCR 行原文。
+    不保存用户评价正文/昵称/地址等敏感内容。
+    """
+    review_raw = ''
+    review_detail = ''
+    for w in list(ui_words or []) + list(ocr_lines or []):
+        c = util.compact(w or '')
+        if not c or len(c) > 80:
+            continue
+        m = REVIEW_COUNT_RE.search(c)
+        if m and not review_raw:
+            review_raw = f"评价·{re.sub(r'\s+', '', m.group('count'))}"
+        if REVIEW_DETAIL_RE.search(c) and not review_detail:
+            review_detail = c[:80]
+    attributes: list[str] = []
+    selling: list[str] = []
+    for raw in ocr_lines or []:
+        c = util.compact(raw or '')
+        if not c or len(c) > 80:
+            continue
+        m = DETAIL_ATTR_RE.match(c)
+        if m:
+            item = f"{m.group('key')}：{m.group('val')}"
+            if item not in attributes:
+                attributes.append(item)
+            continue
+        if (len(c) <= 40 and DETAIL_SELLING_RE.search(c)
+                and not re.search(r'昵称|评论|已购|回答|领取|优惠券|客服', c)):
+            if c not in selling and len(selling) < 20:
+                selling.append(c)
+    return {'review_entry_raw': review_raw, 'review_detail_raw': review_detail,
+            'attributes': attributes[:20], 'selling_point_lines': selling}
+
+
+# ---------------------------------------------------------------------------
+# 规格面板：维度/选项合法性、OCR 冲突、外部营销噪声拒绝
+# ---------------------------------------------------------------------------
+
+def normalize_dim_name(raw: str) -> str | None:
+    name = re.sub(r'[（(]\s*\d+\s*[）)]', '', util.compact(raw or '')).strip()
+    return DIM_ALIASES.get(name)
+
+
+def parse_dim_header(text: str) -> dict | None:
+    c = util.compact(text)
+    if not c or len(c) > 20:
+        return None
+    m = DIM_HEADER_RE.match(c)
+    if not m:
+        return None
+    name = normalize_dim_name(m.group('name'))
+    if not name:
+        return None
+    return {'dim': name, 'count': int(m.group('count')) if m.group('count') else None}
+
+
+def is_noise_label(raw: str) -> bool:
+    c = util.compact(raw)
+    if not c:
+        return True
+    if NOISE_LABEL_RE.search(c):
+        return True
+    if re.search(r'[【\[]?[^【\]]{0,8}区别[^】\]]{0,4}[】\]]?', c) and len(c) <= 24:
+        return True
+    return False
+
+
+def validate_option_label(dim: str, raw: str) -> tuple[str | None, str, str]:
+    """严格选项校验：返回 (规整 label 或 None, 原因码, 说明)。不猜、不模糊归并。"""
+    if not dim or dim not in KNOWN_DIMS:
+        return None, 'unknown_dimension', '维度名未确认'
+    c = util.compact(raw or '')
+    if not c:
+        return None, 'empty', '空标签'
+    if len(c) > 40:
+        return None, 'too_long', '标签过长'
+    if is_noise_label(c):
+        return None, 'noise_marketing', '营销/界面噪声，不是规格选项'
+    if dim == '尺码':
+        if SIZE_ANY_RE.search(c) and not SIZE_CODE_RE.match(c):
+            return None, 'size_concat_or_deformed', '尺码畸形或相邻尺码拼接'
+        m = SIZE_CODE_RE.match(c)
+        if m:
+            return m.group('code'), '', ''
+        m2 = re.match(r'^([0-9A-Za-z+]{1,5}|均码|加大码|中码|大码|小码)(?:[（(].*[）)])?$', c)
+        if m2 and m2.group(1).upper() in SIZE_LETTERS:
+            return m2.group(1).upper(), '', ''
+        return None, 'invalid_size', '尺码格式未确认'
+    # 非尺码维度
+    if SIZE_ANY_RE.search(c):
+        return None, 'size_in_non_size_dim', '非尺码维度出现尺码码型'
+    if c.startswith(('（', '(')):
+        return None, 'leading_bracket', '括号残片/OCR 变形'
+    if re.search(r'[丿忄|\\]|�', c):
+        return None, 'ocr_deformed', 'OCR 残字/变形字符'
+    if re.match(r'^[a-z][\u4e00-\u9fff]', c) or re.match(r'^[0-9]+[\u4e00-\u9fff]', c):
+        return None, 'ocr_deformed', 'OCR 首字符变形'
+    if c.count('（') != c.count('）') or c.count('(') != c.count(')'):
+        return None, 'unbalanced_bracket', '括号不闭合（疑似 OCR 截断/变形）'
+    if not re.search(r'[\u4e00-\u9fffA-Za-z]', c):
+        return None, 'invalid_label', '不含中文/字母'
+    if re.fullmatch(r'[0-9.]+%?', c):
+        return None, 'noise_marketing', '数字/百分比不是规格选项'
+    if len(c) < 2:
+        return None, 'too_short', '标签过短'
+    if len(c) > 24:
+        return None, 'too_long', '规格选项标签过长（疑似句子/营销文案）'
+    return c, '', ''
+
+
+def parse_panel_inventory(lines, *, current_dim: str = '') -> dict[str, Any]:
+    """解析规格面板 OCR 行，产出严格校验后的原始维度与问题清单。
+
+    lines: ocr.OcrLine 列表（或具 text/x/y/w/h/compact 方法的对象）。
+    返回 dimensions=[{name, options:[{label, raw_label, enabled, state, selected, ...}]}],
+    expected_counts, issues, noise_rejected, raw_events, unconfirmed_dim_rows。
+    注意：此处只做维度/选项清点与合法性；是否选中/可售仍需后续读取状态与像素证据。
+    """
+    from ocr import OcrLine  # 仅类型/回退用，不触发设备
+
+    def as_line(ln):
+        if isinstance(ln, OcrLine):
+            return ln
+        return OcrLine(str(ln.get('text', '')), int(ln.get('x', 0)), int(ln.get('y', 0)),
+                       int(ln.get('w', 10)), int(ln.get('h', 10)))
+
+    ocr_lines = [as_line(ln) for ln in (lines or [])]
+    dims_order: list[str] = []
+    dim_opts: dict[str, dict[str, dict]] = {}
+    expected: dict[str, int] = {}
+    issues: list[dict] = []
+    noise_rejected: list[dict] = []
+    raw_events: list[dict] = []
+    cur = normalize_dim_name(current_dim) or ''
+    seen_dims = set()
+
+    # 先按 y 聚合行，再按 x<540 分左右列
+    rows: list[dict] = []
+    for ln in sorted(ocr_lines, key=lambda n: (n.cy, n.x)):
+        c = util.compact(ln.text)
+        if not c or ln.h < 10 or ln.w < 6:
+            continue
+        placed = None
+        for row in rows:
+            if abs(row['y'] - ln.cy) <= 26:
+                placed = row
+                break
+        if placed is None:
+            placed = {'y': ln.cy, 'lines': []}
+            rows.append(placed)
+        placed['lines'].append(ln)
+    rows.sort(key=lambda r: r['y'])
+
+    for row in rows:
+        # 标题行优先：整行任一单元格是维度头
+        header = None
+        for ln in sorted(row['lines'], key=lambda n: n.x):
+            h = parse_dim_header(ln.text)
+            if h:
+                header = h
+                break
+        if header:
+            cur = header['dim']
+            seen_dims.add(cur)
+            if cur not in dim_opts:
+                dim_opts[cur] = {}
+                dims_order.append(cur)
+            if header.get('count') is not None:
+                old = expected.get(cur)
+                if old is not None and old != header['count']:
+                    issues.append({'code': 'count_conflict', 'dim': cur,
+                                   'detail': f'同一维度标题计数不一致：{old} vs {header["count"]}'})
+                expected[cur] = int(header['count'])
+            raw_events.append({'kind': 'header', 'dim': cur, 'count': header.get('count'),
+                               'y': row['y']})
+            continue
+        cols = {0: [], 1: []}
+        for ln in row['lines']:
+            cols[0 if ln.x < 540 else 1].append(ln)
+        for col, seg in cols.items():
+            if not seg:
+                continue
+            seg.sort(key=lambda n: n.x)
+            raw = ''.join(util.compact(n.text) for n in seg)
+            if not raw:
+                continue
+            # 界面按钮/噪声（如 缺货/列表/大图/加入购物车）
+            if is_noise_label(raw):
+                noise_rejected.append({'dim': cur or '', 'raw': raw[:60],
+                                       'reason': 'noise_marketing', 'col': col, 'y': row['y']})
+                raw_events.append({'kind': 'noise', 'dim': cur, 'raw': raw[:80],
+                                   'y': row['y']})
+                continue
+            if not cur:
+                issues.append({'code': 'unknown_dimension', 'raw': raw[:80],
+                               'detail': '选项未处于已确认维度标题之下'})
+                noise_rejected.append({'dim': '', 'raw': raw[:60], 'reason': 'unknown_dimension',
+                                       'col': col, 'y': row['y']})
+                continue
+            label, reason, detail = validate_option_label(cur, raw)
+            if not label:
+                if reason == 'noise_marketing':
+                    noise_rejected.append({'dim': cur, 'raw': raw[:60], 'reason': reason,
+                                           'detail': detail})
+                else:
+                    issues.append({'code': reason, 'dim': cur, 'raw': raw[:80],
+                                   'detail': detail})
+                    noise_rejected.append({'dim': cur, 'raw': raw[:60], 'reason': reason,
+                                           'detail': detail})
+                raw_events.append({'kind': 'rejected', 'dim': cur, 'raw': raw[:80],
+                                   'reason': reason, 'y': row['y']})
+                continue
+            key = util.norm_label(label)
+            rec = dim_opts[cur].get(key)
+            x1 = min(n.x for n in seg); y1 = min(n.y for n in seg)
+            x2 = max(n.x2 for n in seg); y2 = max(n.y2 for n in seg)
+            if rec is None:
+                rec = {'label': label, 'raw_labels': [], 'enabled': True,
+                       'state': '可选', 'selected': False, 'attr_id': '',
+                       'bbox': [x1, y1, x2, y2],
+                       'center': [(x1 + x2) // 2, (y1 + y2) // 2]}
+                dim_opts[cur][key] = rec
+            if raw not in rec['raw_labels']:
+                rec['raw_labels'].append(raw)
+            # 同一规范标签出现多个不同原文 → OCR 冲突（不静默归并）
+            distinct_raw = {util.compact(x) for x in rec['raw_labels']}
+            if len(distinct_raw) > 1:
+                issues.append({'code': 'ocr_conflict', 'dim': cur, 'label': label,
+                               'raws': sorted(distinct_raw)[:5],
+                               'detail': '同一选项出现不同 OCR 原文，未静默归并'})
+            raw_events.append({'kind': 'option', 'dim': cur, 'label': label, 'raw': raw[:80],
+                               'col': col, 'y': row['y'], 'bbox': [x1, y1, x2, y2]})
+
+    dimensions: list[dict] = []
+    for name in dims_order:
+        opts = list(dim_opts.get(name, {}).values())
+        for o in opts:
+            o['raw_label'] = o['raw_labels'][0] if o['raw_labels'] else o['label']
+        dimensions.append({'name': name, 'options': opts})
+        exp = expected.get(name)
+        if exp is not None and exp != len(opts):
+            issues.append({'code': 'count_mismatch', 'dim': name,
+                           'detail': f'标题计数 {exp} 与合法选项数 {len(opts)} 不一致（可能含噪声/漏读/OCR冲突）'})
+        if not opts:
+            issues.append({'code': 'empty_dimension', 'dim': name, 'detail': '维度下没有合法选项'})
+    if not dimensions:
+        issues.append({'code': 'no_dimensions', 'detail': '未读取到已确认的规格维度'})
+    # 未确认维度/未知维度来自 raw 事件（未命名规格等）
+    for ev in raw_events:
+        if ev.get('kind') == 'rejected' and ev.get('reason') == 'unknown_dimension':
+            break
+    return {
+        'dimensions': dimensions,
+        'expected_counts': expected,
+        'issues': issues,
+        'noise_rejected': noise_rejected,
+        'raw_events': raw_events,
+    }
+
+
+# ---------------------------------------------------------------------------
+# “已选”回显严格解析（真机适配器与选中证据共用；禁止子串匹配）
+# ---------------------------------------------------------------------------
+
+_ECHO_PREFIX_RE = re.compile(r'^已选(?:\s*[:：]\s*|\s+|$|(?=[（(]))')
+_ECHO_TOKEN_SPLIT_RE = re.compile(r'[\s,，;；、|]+')
+
+
+def _echo_dimensions(dimensions) -> list[tuple[str, list[str]]]:
+    out: list[tuple[str, list[str]]] = []
+    for d in dimensions or []:
+        if isinstance(d, dict):
+            name = str(d.get('name') or '')
+            labels = []
+            for o in d.get('options') or []:
+                labels.append(str(o.get('label') if isinstance(o, dict) else o))
+        elif isinstance(d, (tuple, list)) and len(d) >= 2:
+            name = str(d[0] or '')
+            labels = [str(o.get('label') if isinstance(o, dict) else o) for o in (d[1] or [])]
+        else:
+            name = str(getattr(d, 'name', '') or '')
+            labels = [str(getattr(o, 'label', o)) for o in (getattr(d, 'options', None) or [])]
+        if name:
+            out.append((name, [x for x in labels if x]))
+    return out
+
+
+def _echo_tokenize(body: str) -> list[str]:
+    """按空白/常用分隔符切词；括号内空格不拆；冒号/等号仅在明确结构时拆分。"""
+    s = util.nfkc(body or '').strip()
+    # 括号说明内部的空格不构成分隔（如 “160/78B （高160 重105-129斤）”）
+    def _tight(m):
+        return re.sub(r'\s+', '', m.group(0))
+    s = re.sub(r'[（(][^）)]*[）)]', _tight, s)
+    tokens: list[str] = []
+    for tok in _ECHO_TOKEN_SPLIT_RE.split(s):
+        tok = tok.strip()
+        if not tok:
+            continue
+        # “颜色：黑色 / 颜色=黑色” 拆成维度 token 与值 token；避免误伤时间/尺码中的斜杠
+        if re.search(r'[=:：]', tok):
+            parts = [p for p in re.split(r'[=:：]+', tok) if p]
+            tokens.extend(parts or [tok])
+        else:
+            tokens.append(tok)
+    return tokens
+
+
+def parse_echo_selection(lines, dimensions) -> dict[str, Any]:
+    """严格解析页面“已选...”回显行，禁止子串匹配。
+
+    规则：
+    - 仅识别以“已选”开头的 OCR 行；多个内容不同的“已选”行视为歧义。
+    - 值必须与某个选项的完整规范标签精确相等（归一化后整 token 相等），
+      不做包含/相似/形近匹配（L 不会匹配 XL/XXL）。
+    - 支持“维度 值 / 维度：值 / 维度=值”显式限定维度；若值不属于该维度则记为问题。
+    - token 命中多个维度选项、同一维度出现不同值、未知 token 均记入 problems，
+      且该歧义/冲突不会写入 active。
+    - 返回 active（仅无歧义确认的维度）、evidence、problems、found、echo_text、
+      complete（无 problems 且完整覆盖所有已知维度）。
+    """
+    dims = _echo_dimensions(dimensions)
+    dim_order = [n for n, _ in dims]
+    dim_opts: dict[str, dict[str, str]] = {}
+    token_index: dict[str, list[tuple[str, str]]] = {}
+    for name, labels in dims:
+        bucket: dict[str, str] = {}
+        for lab in labels:
+            nl = util.norm_label(lab)
+            if not nl:
+                continue
+            bucket[nl] = lab
+            token_index.setdefault(nl, []).append((name, lab))
+        dim_opts[name] = bucket
+
+    found_lines: list[str] = []
+    for raw in lines or []:
+        text = raw.text if hasattr(raw, 'text') else str(raw)
+        s = util.nfkc(text or '').strip()
+        if _ECHO_PREFIX_RE.match(s):
+            found_lines.append(s)
+    if not found_lines:
+        return {'found': False, 'echo_text': '', 'active': {}, 'evidence': [],
+                'problems': [], 'complete': False}
+
+    problems: list[dict] = []
+    # 去重完全相同的行；内容不同则记录歧义，仅以第一条解析（complete 必为 False）
+    uniq: list[str] = []
+    seen_norm: set[str] = set()
+    for s in found_lines:
+        key = re.sub(r'\s+', '', s)
+        if key not in seen_norm:
+            seen_norm.add(key)
+            uniq.append(s)
+    if len(uniq) > 1:
+        problems.append({'code': 'multiple_echo_lines', 'count': len(uniq),
+                         'detail': '出现多条内容不同的“已选”回显，存在歧义'})
+    first = uniq[0]
+    body = _ECHO_PREFIX_RE.sub('', first, count=1)
+    tokens = _echo_tokenize(body)
+
+    active: dict[str, str] = {}
+    evidence: list[dict] = []
+    dim_norm = {util.norm_label(n): n for n in dim_order}
+
+    def assign(dim: str, label: str) -> None:
+        if dim in active:
+            if util.norm_label(active[dim]) != util.norm_label(label):
+                problems.append({'code': 'conflicting_echo_value', 'dim': dim,
+                                 'values': [active[dim], label]})
+            return
+        active[dim] = label
+        evidence.append({'dim': dim, 'value': label, 'source': 'echo_text',
+                         'selected': True, 'raw': first[:160]})
+
+    pending_dim: str | None = None
+    for tok in tokens:
+        nt = util.norm_label(tok)
+        if not nt:
+            continue
+        if nt in dim_norm:
+            if pending_dim is not None:
+                problems.append({'code': 'dimension_without_value', 'dim': pending_dim})
+            pending_dim = dim_norm[nt]
+            continue
+        if pending_dim is not None:
+            label = dim_opts.get(pending_dim, {}).get(nt)
+            if label is None:
+                problems.append({'code': 'dimension_value_mismatch', 'dim': pending_dim,
+                                 'token': tok[:40],
+                                 'detail': '回显值不属于该维度或不是完整规范选项'})
+            else:
+                assign(pending_dim, label)
+            pending_dim = None
+            continue
+        cands = token_index.get(nt, [])
+        if not cands:
+            problems.append({'code': 'unknown_echo_token', 'token': tok[:40],
+                             'detail': '回显片段不是任何已知选项的完整值'})
+        elif len(cands) > 1:
+            problems.append({'code': 'ambiguous_echo_token', 'token': tok[:40],
+                             'candidates': [f'{d}={l}' for d, l in cands][:6],
+                             'detail': '回显片段同时命中多个维度/选项'})
+        else:
+            assign(cands[0][0], cands[0][1])
+    if pending_dim is not None:
+        problems.append({'code': 'dimension_without_value', 'dim': pending_dim})
+
+    complete = bool(dims) and not problems and all(d in active for d in dim_order)
+    return {'found': True, 'echo_text': first[:200], 'active': active,
+            'evidence': evidence, 'problems': problems, 'complete': complete,
+            'token_count': len(tokens)}
+
+
+def parse_echo_pairs(text: str) -> list[tuple[str, str]]:
+    """从兼容回显文本（如“橙色高亮选中：颜色=黑色；尺码=M”）提取显式 维度=值 对。
+
+    只接受完整 token 的 维度=值/维度：值 结构；普通包含文本不产生配对。
+    """
+    s = util.nfkc(text or '').strip()
+    s = _ECHO_PREFIX_RE.sub('', s, count=1)
+    pairs: list[tuple[str, str]] = []
+    for tok in re.split(r'[；;，,|\s]+', s):
+        tok = tok.strip()
+        if not tok:
+            continue
+        left = right = ''
+        if '=' in tok:
+            left, right = tok.split('=', 1)
+            left = re.split(r'[:：]', left)[-1]
+        elif re.search(r'[:：]', tok):
+            parts = re.split(r'[:：]', tok)
+            if len(parts) >= 2:
+                left, right = parts[-2], parts[-1]
+        left, right = left.strip(), right.strip()
+        if util.norm_label(left) and util.norm_label(right):
+            pairs.append((left, right))
+    return pairs

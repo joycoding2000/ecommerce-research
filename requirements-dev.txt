@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# 测试可选依赖：校验生成的 .xlsx 文件（未安装时相关断言自动跳过）
+openpyxl>=3.1

@@ -1,0 +1,1323 @@
+"""全新独立调查库（research_v1）与状态/检查点/计时持久化。
+
+硬约束：
+- 只接受新建或 schema_version=research_v1 的库；旧 samples.sqlite 等一律以只读方式探测后拒绝，
+  绝不执行建表/写入/迁移。
+- 原始证据、商品观察、SKU 观察只追加（SQLite 触发器禁止 UPDATE/DELETE）。
+- 所有写入异常向上抛出，不静默吞错。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import SCHEMA_VERSION, util
+
+LEAF_PHASES = (
+    'page_wait', 'xml_dump', 'ocr_list', 'ocr_panel', 'ocr_extract', 'navigation',
+    'sku_select', 'sku_read', 'db_commit', 'rest', 'blocked',
+)
+
+SCHEMA_SQL = r"""
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS campaigns(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  objective TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'planned',
+  started_at TEXT,
+  finished_at TEXT,
+  timezone TEXT NOT NULL DEFAULT '+08:00',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shops(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slot INTEGER NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL,
+  brand_target TEXT NOT NULL,
+  relation TEXT NOT NULL DEFAULT 'owner_specified',
+  brand_policy TEXT NOT NULL DEFAULT 'strict',
+  shop_id TEXT NOT NULL DEFAULT '',
+  seller_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'configured',
+  verified INTEGER NOT NULL DEFAULT 0,
+  verify_level TEXT NOT NULL DEFAULT '',
+  verify_evidence_json TEXT NOT NULL DEFAULT '{}',
+  verify_evidence_id INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  status TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'l1_l2',
+  started_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  finished_at TEXT,
+  wall_ms INTEGER NOT NULL DEFAULT 0,
+  stop_code TEXT NOT NULL DEFAULT '',
+  stop_detail TEXT NOT NULL DEFAULT '',
+  steps INTEGER NOT NULL DEFAULT 0,
+  last_unit_key TEXT NOT NULL DEFAULT '',
+  pid INTEGER,
+  resumed_from_run_id INTEGER,
+  max_products INTEGER,
+  max_seconds REAL,
+  summary_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS raw_evidence(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER,
+  run_id INTEGER,
+  shop_id INTEGER,
+  product_id INTEGER,
+  kind TEXT NOT NULL,
+  source TEXT NOT NULL,
+  collected_at TEXT NOT NULL,
+  timezone TEXT NOT NULL DEFAULT '+08:00',
+  payload_json TEXT NOT NULL,
+  truncated INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '',
+  file_path TEXT NOT NULL DEFAULT '',
+  sha256 TEXT NOT NULL DEFAULT '',
+  byte_size INTEGER NOT NULL DEFAULT 0,
+  width INTEGER,
+  height INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS list_scans(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  status TEXT NOT NULL DEFAULT 'in_progress',
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  screens INTEGER NOT NULL DEFAULT 0,
+  cards_seen INTEGER NOT NULL DEFAULT 0,
+  cards_unique INTEGER NOT NULL DEFAULT 0,
+  unrecognized INTEGER NOT NULL DEFAULT 0,
+  end_marker INTEGER NOT NULL DEFAULT 0,
+  reliable_start INTEGER NOT NULL DEFAULT 1,
+  gap_detected INTEGER NOT NULL DEFAULT 0,
+  wall_ms INTEGER NOT NULL DEFAULT 0,
+  stop_reason TEXT NOT NULL DEFAULT '',
+  anchor_json TEXT NOT NULL DEFAULT '{}',
+  resumed_from_scan_id INTEGER,
+  rescan_after_interrupt INTEGER NOT NULL DEFAULT 0,
+  resume_used INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS list_screens(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scan_id INTEGER NOT NULL REFERENCES list_scans(id),
+  screen_no INTEGER NOT NULL,
+  signature TEXT NOT NULL,
+  card_count INTEGER NOT NULL DEFAULT 0,
+  new_cards INTEGER NOT NULL DEFAULT 0,
+  end_marker INTEGER NOT NULL DEFAULT 0,
+  evidence_id INTEGER NOT NULL REFERENCES raw_evidence(id),
+  created_at TEXT NOT NULL,
+  UNIQUE(scan_id, screen_no)
+);
+
+CREATE TABLE IF NOT EXISTS list_cards(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scan_id INTEGER NOT NULL REFERENCES list_scans(id),
+  screen_no INTEGER NOT NULL,
+  card_key TEXT NOT NULL,
+  occurrence INTEGER NOT NULL DEFAULT 1,
+  col TEXT NOT NULL DEFAULT '',
+  tap_x INTEGER,
+  tap_y INTEGER,
+  title_raw TEXT NOT NULL DEFAULT '',
+  price_text TEXT NOT NULL DEFAULT '',
+  price_label TEXT NOT NULL DEFAULT '',
+  price_cents INTEGER,
+  sales_raw TEXT NOT NULL DEFAULT '',
+  extras_json TEXT NOT NULL DEFAULT '[]',
+  rank_raw TEXT NOT NULL DEFAULT '',
+  brand_hint TEXT NOT NULL DEFAULT 'unknown',
+  brand_evidence TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  product_id INTEGER,
+  resolution_note TEXT NOT NULL DEFAULT '',
+  evidence_id INTEGER NOT NULL REFERENCES raw_evidence(id),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(scan_id, card_key)
+);
+
+CREATE TABLE IF NOT EXISTS products(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  item_id TEXT,
+  temp_key TEXT NOT NULL DEFAULT '',
+  identity_status TEXT NOT NULL,
+  brand_state TEXT NOT NULL DEFAULT 'unknown',
+  seller_id TEXT NOT NULL DEFAULT '',
+  title_display TEXT NOT NULL DEFAULT '',
+  title_source TEXT NOT NULL DEFAULT '',
+  title_quality TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  l2_status TEXT NOT NULL DEFAULT 'not_started',
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  UNIQUE(shop_id, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS product_observations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  observed_at TEXT NOT NULL,
+  observation_kind TEXT NOT NULL DEFAULT 'l1_initial',
+  identity_status TEXT NOT NULL,
+  brand_state TEXT NOT NULL DEFAULT '',
+  title_full TEXT,
+  title_source TEXT,
+  title_raw_intent TEXT,
+  title_nodes_raw_json TEXT,
+  prices_json TEXT,
+  display_price_cents INTEGER,
+  display_price_label TEXT,
+  sales_raw TEXT,
+  review_entry_raw TEXT,
+  discounts_json TEXT,
+  attributes_json TEXT,
+  sku_hint TEXT,
+  image_ref TEXT,
+  source_level TEXT NOT NULL DEFAULT '',
+  fields_requested_json TEXT NOT NULL DEFAULT '[]',
+  fields_unknown_json TEXT NOT NULL DEFAULT '[]',
+  evidence_id INTEGER NOT NULL REFERENCES raw_evidence(id),
+  unit_wall_ms INTEGER,
+  notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS sku_sessions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  session_no INTEGER NOT NULL DEFAULT 1,
+  resumed_from_session_id INTEGER,
+  entry_method TEXT NOT NULL DEFAULT '',
+  panel_opened INTEGER NOT NULL DEFAULT 0,
+  dimensions_json TEXT NOT NULL DEFAULT '[]',
+  expected_counts_json TEXT NOT NULL DEFAULT '{}',
+  validation_json TEXT NOT NULL DEFAULT '{}',
+  plan_json TEXT NOT NULL DEFAULT '{}',
+  target_min INTEGER NOT NULL DEFAULT 3,
+  target_max INTEGER NOT NULL DEFAULT 5,
+  planned_n INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'in_progress',
+  completion_status TEXT NOT NULL DEFAULT 'not_started',
+  reason TEXT NOT NULL DEFAULT '',
+  issues_json TEXT NOT NULL DEFAULT '[]',
+  inventory_evidence_id INTEGER,
+  evidence_id INTEGER,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  wall_ms INTEGER NOT NULL DEFAULT 0,
+  resume_count INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(campaign_id, product_id, session_no)
+);
+
+CREATE TABLE IF NOT EXISTS sku_plan_items(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sku_sessions(id),
+  seq INTEGER NOT NULL,
+  attrs_json TEXT NOT NULL,
+  attrs_key TEXT NOT NULL,
+  is_primary INTEGER NOT NULL DEFAULT 1,
+  role TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_price_result TEXT NOT NULL DEFAULT '',
+  observation_id INTEGER,
+  reason TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  UNIQUE(session_id, attrs_key),
+  UNIQUE(session_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS sku_observations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sku_sessions(id),
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  attrs_json TEXT NOT NULL,
+  attrs_key TEXT NOT NULL,
+  sku_id TEXT NOT NULL DEFAULT '',
+  key_kind TEXT NOT NULL DEFAULT 'local_key',
+  selected_echo TEXT NOT NULL DEFAULT '',
+  selection_evidence_json TEXT NOT NULL DEFAULT '[]',
+  quantity INTEGER,
+  package_spec TEXT NOT NULL DEFAULT '',
+  price_text_raw TEXT NOT NULL DEFAULT '',
+  price_label TEXT NOT NULL DEFAULT '',
+  price_cents INTEGER,
+  price_type TEXT NOT NULL DEFAULT '',
+  price_result TEXT NOT NULL,
+  price_valid INTEGER NOT NULL DEFAULT 0 CHECK(price_valid IN (0, 1)),
+  reason TEXT NOT NULL DEFAULT '',
+  condition_text TEXT NOT NULL DEFAULT '',
+  condition_observed INTEGER NOT NULL DEFAULT 0,
+  screenshots_json TEXT NOT NULL DEFAULT '[]',
+  evidence_id INTEGER NOT NULL REFERENCES raw_evidence(id),
+  collected_at TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  UNIQUE(session_id, attrs_key),
+  CHECK(price_valid = 0 OR (price_result = 'valid' AND price_cents IS NOT NULL AND price_cents > 0))
+);
+
+CREATE TABLE IF NOT EXISTS product_sku_coverage(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+  session_id INTEGER REFERENCES sku_sessions(id),
+  scope TEXT NOT NULL DEFAULT 'representative_sample',
+  planned_n INTEGER NOT NULL DEFAULT 0,
+  attempted_n INTEGER NOT NULL DEFAULT 0,
+  observed_valid_n INTEGER NOT NULL DEFAULT 0,
+  observed_out_of_stock_n INTEGER NOT NULL DEFAULT 0,
+  observed_disabled_n INTEGER NOT NULL DEFAULT 0,
+  observed_invalid_n INTEGER NOT NULL DEFAULT 0,
+  sellable_total INTEGER,
+  complete_claim INTEGER NOT NULL DEFAULT 0 CHECK(complete_claim IN (0, 1)),
+  l2_status TEXT NOT NULL DEFAULT 'not_started',
+  completion_status TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  UNIQUE(campaign_id, product_id),
+  CHECK(sellable_total IS NULL OR scope = 'full_enumeration')
+);
+
+CREATE TABLE IF NOT EXISTS run_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  unit_key TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  outcome TEXT NOT NULL DEFAULT '',
+  reason_code TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS timing_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  phase TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL CHECK(duration_ms >= 0),
+  note TEXT NOT NULL DEFAULT '',
+  unit_key TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS run_counters(
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  name TEXT NOT NULL,
+  value INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(run_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_list_scans_shop ON list_scans(shop_id, id);
+CREATE INDEX IF NOT EXISTS idx_list_cards_scan ON list_cards(scan_id, screen_no);
+CREATE INDEX IF NOT EXISTS idx_products_shop ON products(shop_id);
+CREATE INDEX IF NOT EXISTS idx_obs_product ON product_observations(product_id, id);
+CREATE INDEX IF NOT EXISTS idx_sku_obs_session ON sku_observations(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_timing_run ON timing_events(run_id);
+CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id);
+
+CREATE TRIGGER IF NOT EXISTS raw_evidence_no_update
+BEFORE UPDATE ON raw_evidence BEGIN SELECT RAISE(ABORT, 'raw_evidence is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS raw_evidence_no_delete
+BEFORE DELETE ON raw_evidence BEGIN SELECT RAISE(ABORT, 'raw_evidence is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS product_observations_no_update
+BEFORE UPDATE ON product_observations BEGIN SELECT RAISE(ABORT, 'product_observations is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS product_observations_no_delete
+BEFORE DELETE ON product_observations BEGIN SELECT RAISE(ABORT, 'product_observations is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS sku_observations_no_update
+BEFORE UPDATE ON sku_observations BEGIN SELECT RAISE(ABORT, 'sku_observations is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS sku_observations_no_delete
+BEFORE DELETE ON sku_observations BEGIN SELECT RAISE(ABORT, 'sku_observations is append-only'); END;
+
+CREATE VIEW IF NOT EXISTS v_product_latest AS
+SELECT p.id AS product_id, p.shop_id, p.item_id, p.identity_status, p.brand_state,
+       p.seller_id, p.l2_status, p.title_display, p.title_source,
+       (SELECT o.title_full FROM product_observations o WHERE o.product_id = p.id
+          AND o.title_full IS NOT NULL AND o.title_full <> '' ORDER BY o.id DESC LIMIT 1) AS title_full,
+       (SELECT o.title_raw_intent FROM product_observations o WHERE o.product_id = p.id
+          AND o.title_raw_intent IS NOT NULL AND o.title_raw_intent <> '' ORDER BY o.id DESC LIMIT 1) AS title_raw_intent,
+       (SELECT o.prices_json FROM product_observations o WHERE o.product_id = p.id
+          AND o.prices_json IS NOT NULL AND o.prices_json <> '' ORDER BY o.id DESC LIMIT 1) AS prices_json,
+       (SELECT o.display_price_cents FROM product_observations o WHERE o.product_id = p.id
+          AND o.display_price_cents IS NOT NULL ORDER BY o.id DESC LIMIT 1) AS display_price_cents,
+       (SELECT o.display_price_label FROM product_observations o WHERE o.product_id = p.id
+          AND o.display_price_label IS NOT NULL AND o.display_price_label <> '' ORDER BY o.id DESC LIMIT 1) AS display_price_label,
+       (SELECT o.sales_raw FROM product_observations o WHERE o.product_id = p.id
+          AND o.sales_raw IS NOT NULL AND o.sales_raw <> '' ORDER BY o.id DESC LIMIT 1) AS sales_raw,
+       (SELECT o.review_entry_raw FROM product_observations o WHERE o.product_id = p.id
+          AND o.review_entry_raw IS NOT NULL AND o.review_entry_raw <> '' ORDER BY o.id DESC LIMIT 1) AS review_entry_raw,
+       (SELECT o.discounts_json FROM product_observations o WHERE o.product_id = p.id
+          AND o.discounts_json IS NOT NULL AND o.discounts_json <> '' ORDER BY o.id DESC LIMIT 1) AS discounts_json,
+       (SELECT o.attributes_json FROM product_observations o WHERE o.product_id = p.id
+          AND o.attributes_json IS NOT NULL AND o.attributes_json <> '' ORDER BY o.id DESC LIMIT 1) AS attributes_json,
+       (SELECT o.sku_hint FROM product_observations o WHERE o.product_id = p.id
+          AND o.sku_hint IS NOT NULL AND o.sku_hint <> '' ORDER BY o.id DESC LIMIT 1) AS sku_hint,
+       (SELECT o.image_ref FROM product_observations o WHERE o.product_id = p.id
+          AND o.image_ref IS NOT NULL AND o.image_ref <> '' ORDER BY o.id DESC LIMIT 1) AS image_ref,
+       (SELECT o.evidence_id FROM product_observations o WHERE o.product_id = p.id
+          ORDER BY o.id DESC LIMIT 1) AS latest_evidence_id,
+       (SELECT o.observed_at FROM product_observations o WHERE o.product_id = p.id
+          ORDER BY o.id DESC LIMIT 1) AS latest_observed_at
+FROM products p;
+
+CREATE VIEW IF NOT EXISTS v_valid_sku_prices AS
+SELECT o.id AS observation_id, o.product_id, o.shop_id, p.item_id, p.identity_status,
+       o.campaign_id, o.run_id, o.session_id, o.attrs_json, o.attrs_key,
+       o.price_label, o.price_cents, o.price_type, o.price_text_raw,
+       o.condition_text, o.condition_observed, o.quantity, o.evidence_id, o.collected_at
+FROM sku_observations o JOIN products p ON p.id = o.product_id
+WHERE o.price_valid = 1 AND o.price_result = 'valid' AND o.evidence_id IS NOT NULL
+  AND EXISTS (SELECT 1 FROM raw_evidence e WHERE e.id = o.evidence_id);
+"""
+
+
+class IsolationError(ValueError):
+    """拒绝打开非 research_v1 的旧库或混杂库。"""
+
+
+class Store:
+    def __init__(self, db: sqlite3.Connection, path: str | Path):
+        self.db = db
+        self.path = str(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('PRAGMA foreign_keys = ON')
+
+    # ------------------------------------------------------------------ 打开/建库
+    @classmethod
+    def connect(cls, path: str | Path) -> 'Store':
+        p = Path(path)
+        is_memory = str(path) == ':memory:'
+        if not is_memory:
+            if p.exists() and p.stat().st_size > 0:
+                # 先以只读 URI 检查是否已有 research_v1 meta；绝不向旧库写入
+                ro = sqlite3.connect(f'file:{p.resolve().as_posix()}?mode=ro', uri=True)
+                try:
+                    has_meta = bool(ro.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                    ).fetchone())
+                    version = ''
+                    if has_meta:
+                        row = ro.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                        version = row[0] if row else ''
+                except sqlite3.DatabaseError as exc:
+                    raise IsolationError(f'拒绝打开非研究库/损坏文件：{p}（{type(exc).__name__}）') from exc
+                finally:
+                    ro.close()
+                if version != SCHEMA_VERSION:
+                    raise IsolationError(
+                        f'拒绝打开旧库或非 {SCHEMA_VERSION} 库：{p}。请使用全新独立数据库路径。')
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(p) if not is_memory else ':memory:', timeout=15)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys = ON')
+        db.executescript(SCHEMA_SQL)
+        db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (SCHEMA_VERSION,))
+        db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('profile', 'fresh-isolated')")
+        db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?)", (util.now_iso(),))
+        db.commit()
+        return cls(db, path)
+
+    def close(self) -> None:
+        try:
+            self.db.close()
+        except Exception:
+            pass
+
+    def __del__(self):
+        try:
+            self.db.close()
+        except Exception:
+            pass
+
+    def schema_version(self) -> str:
+        row = self.db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        return row[0] if row else ''
+
+    # ------------------------------------------------------------------ campaigns / shops
+    def create_campaign(self, name: str, objective: str = '', note: str = '') -> int:
+        if not (name or '').strip():
+            raise ValueError('campaign 名称不能为空')
+        now = util.now_iso()
+        with self.db:
+            cur = self.db.execute(
+                '''INSERT INTO campaigns(name, objective, status, started_at, note, created_at)
+                   VALUES(?, ?, 'running', ?, ?, ?)''',
+                (name.strip(), objective.strip(), now, note.strip(), now))
+        return int(cur.lastrowid)
+
+    def get_campaign(self, campaign_id: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM campaigns WHERE id=?', (campaign_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_campaigns(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute('SELECT * FROM campaigns ORDER BY id')]
+
+    def upsert_shop(self, slot: int, name: str, url: str, brand_target: str, *,
+                    relation: str = 'owner_specified', brand_policy: str = 'strict',
+                    shop_id: str = '', seller_id: str = '') -> int:
+        if slot < 0 or slot > 2:
+            raise ValueError('店铺槽位只允许 0..2')
+        if not name.strip() or not url.strip() or not brand_target.strip():
+            raise ValueError('店铺名称/URL/目标品牌不能为空')
+        now = util.now_iso()
+        with self.db:
+            row = self.db.execute('SELECT * FROM shops WHERE slot=?', (slot,)).fetchone()
+            if row:
+                old = dict(row)
+                if shop_id and old['shop_id'] and shop_id != old['shop_id']:
+                    raise ValueError('shop_id 与已配置不一致，拒绝覆盖')
+                if seller_id and old['seller_id'] and seller_id != old['seller_id']:
+                    raise ValueError('seller_id 与已配置不一致，拒绝覆盖')
+                self.db.execute(
+                    '''UPDATE shops SET name=?, url=?, brand_target=?, relation=?, brand_policy=?,
+                       shop_id=?, seller_id=?, updated_at=? WHERE slot=?''',
+                    (name.strip(), url.strip(), brand_target.strip(), relation, brand_policy,
+                     shop_id or old['shop_id'], seller_id or old['seller_id'], now, slot))
+                return int(old['id'])
+            cur = self.db.execute(
+                '''INSERT INTO shops(slot, name, url, brand_target, relation, brand_policy,
+                   shop_id, seller_id, status, verified, created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,'configured',0,?,?)''',
+                (slot, name.strip(), url.strip(), brand_target.strip(), relation, brand_policy,
+                 shop_id, seller_id, now, now))
+        return int(cur.lastrowid)
+
+    def get_shop(self, slot: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM shops WHERE slot=?', (slot,)).fetchone()
+        return dict(row) if row else None
+
+    def get_shop_by_id(self, shop_db_id: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM shops WHERE id=?', (shop_db_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_shops(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute('SELECT * FROM shops ORDER BY slot')]
+
+    def update_shop_verification(self, shop_db_id: int, *, shop_id: str, seller_id: str,
+                                 status: str, verified: bool, verify_level: str,
+                                 evidence: dict, evidence_id: int) -> None:
+        now = util.now_iso()
+        with self.db:
+            self.db.execute(
+                '''UPDATE shops SET shop_id=?, seller_id=?, status=?, verified=?, verify_level=?,
+                   verify_evidence_json=?, verify_evidence_id=?, updated_at=? WHERE id=?''',
+                (shop_id, seller_id, status, 1 if verified else 0, verify_level,
+                 json.dumps(evidence, ensure_ascii=False), evidence_id, now, shop_db_id))
+
+    # ------------------------------------------------------------------ runs / 心跳 / 陈旧运行
+    def create_run(self, campaign_id: int, shop_id: int, *, mode: str = 'l1_l2',
+                   max_products: int | None = None, max_seconds: float | None = None,
+                   pid: int | None = None, resumed_from_run_id: int | None = None,
+                   now: str | None = None) -> int:
+        ts = now or util.now_iso()
+        with self.db:
+            cur = self.db.execute(
+                '''INSERT INTO runs(campaign_id, shop_id, status, mode, started_at, heartbeat_at,
+                   pid, resumed_from_run_id, max_products, max_seconds)
+                   VALUES(?,?, 'running', ?, ?, ?, ?, ?, ?, ?)''',
+                (campaign_id, shop_id, mode, ts, ts, pid, resumed_from_run_id, max_products, max_seconds))
+        return int(cur.lastrowid)
+
+    def get_run(self, run_id: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_runs(self, limit: int = 50) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            'SELECT * FROM runs ORDER BY id DESC LIMIT ?', (limit,))]
+
+    def list_running_runs(self) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM runs WHERE status='running' ORDER BY id")]
+
+    def mark_stale_runs(self, now: str, threshold_seconds: float = 180.0) -> list[int]:
+        """把心跳过期的 running 运行标 interrupted_unknown；保留检查点，不自动续跑。"""
+        now_dt = util.parse_iso(now)
+        if now_dt is None:
+            raise ValueError('now 必须为 ISO 时间')
+        marked: list[int] = []
+        for row in self.list_running_runs():
+            hb = util.parse_iso(row.get('heartbeat_at') or '')
+            if hb is None or (now_dt - hb).total_seconds() >= threshold_seconds:
+                with self.db:
+                    cur = self.db.execute(
+                        '''UPDATE runs SET status='interrupted_unknown', finished_at=?,
+                           stop_code='stale_heartbeat',
+                           stop_detail='启动时发现陈旧 running 心跳，已标 interrupted_unknown 并保留检查点'
+                           WHERE id=? AND status='running' ''',
+                        (now, row['id']))
+                if cur.rowcount:
+                    marked.append(int(row['id']))
+        return marked
+
+    def heartbeat_run(self, run_id: int, now: str | None = None, *,
+                      steps_delta: int = 0, last_unit_key: str | None = None) -> None:
+        ts = now or util.now_iso()
+        with self.db:
+            if last_unit_key is not None:
+                self.db.execute(
+                    'UPDATE runs SET heartbeat_at=?, steps=steps+?, last_unit_key=? WHERE id=?',
+                    (ts, steps_delta, last_unit_key, run_id))
+            else:
+                self.db.execute(
+                    'UPDATE runs SET heartbeat_at=?, steps=steps+? WHERE id=?',
+                    (ts, steps_delta, run_id))
+
+    def finish_run(self, run_id: int, status: str, *, stop_code: str = '',
+                   stop_detail: str = '', wall_ms: int = 0, summary: dict | None = None,
+                   now: str | None = None) -> None:
+        if status not in ('completed_slice', 'paused_owner', 'blocked_verify', 'blocked_error',
+                          'interrupted_unknown'):
+            raise ValueError('非法终止运行状态：' + str(status))
+        ts = now or util.now_iso()
+        with self.db:
+            self.db.execute(
+                '''UPDATE runs SET status=?, finished_at=?, heartbeat_at=?, stop_code=?,
+                   stop_detail=?, wall_ms=?, summary_json=? WHERE id=?''',
+                (status, ts, ts, stop_code, stop_detail[:1000], int(wall_ms),
+                 json.dumps(summary or {}, ensure_ascii=False), run_id))
+
+    def record_run_event(self, run_id: int, kind: str, *, unit_key: str = '', outcome: str = '',
+                         reason_code: str = '', detail: str = '', now: str | None = None) -> int:
+        with self.db:
+            cur = self.db.execute(
+                '''INSERT INTO run_events(run_id, unit_key, kind, outcome, reason_code, detail, created_at)
+                   VALUES(?,?,?,?,?,?,?)''',
+                (run_id, unit_key, kind, outcome, reason_code, detail[:800], now or util.now_iso()))
+        return int(cur.lastrowid)
+
+    # ------------------------------------------------------------------ 原始证据（只追加）
+    def insert_evidence(self, *, kind: str, source: str, campaign_id: int | None,
+                        run_id: int | None, shop_id: int | None, product_id: int | None,
+                        payload: dict[str, Any], collected_at: str, truncated: bool = False,
+                        note: str = '', file_path: str = '', sha256: str = '',
+                        byte_size: int = 0, width: int | None = None,
+                        height: int | None = None) -> int:
+        with self.db:
+            cur = self.db.execute(
+                '''INSERT INTO raw_evidence(campaign_id, run_id, shop_id, product_id, kind, source,
+                   collected_at, payload_json, truncated, note, file_path, sha256, byte_size, width, height)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (campaign_id, run_id, shop_id, product_id, kind, source, collected_at,
+                 json.dumps(payload, ensure_ascii=False, sort_keys=True), 1 if truncated else 0,
+                 note[:400], file_path, sha256, int(byte_size), width, height))
+        return int(cur.lastrowid)
+
+    def get_evidence(self, evidence_id: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM raw_evidence WHERE id=?', (evidence_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_evidence(self, campaign_id: int | None = None, kind: str | None = None) -> list[dict]:
+        sql = 'SELECT * FROM raw_evidence WHERE 1=1'
+        args: list[Any] = []
+        if campaign_id is not None:
+            sql += ' AND campaign_id=?'
+            args.append(campaign_id)
+        if kind:
+            sql += ' AND kind=?'
+            args.append(kind)
+        sql += ' ORDER BY id'
+        return [dict(r) for r in self.db.execute(sql, args)]
+
+    # ------------------------------------------------------------------ 列表扫描/检查点
+    def create_list_scan(self, campaign_id: int, run_id: int, shop_id: int, *,
+                         resumed_from_scan_id: int | None = None, rescan: bool = False,
+                         now: str | None = None) -> int:
+        ts = now or util.now_iso()
+        with self.db:
+            cur = self.db.execute(
+                '''INSERT INTO list_scans(campaign_id, run_id, shop_id, status, started_at,
+                   resumed_from_scan_id, rescan_after_interrupt)
+                   VALUES(?,?,?,'in_progress',?,?,?)''',
+                (campaign_id, run_id, shop_id, ts, resumed_from_scan_id, 1 if rescan else 0))
+        return int(cur.lastrowid)
+
+    def get_list_scan(self, scan_id: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM list_scans WHERE id=?', (scan_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_resumable_scan(self, shop_id: int) -> dict | None:
+        row = self.db.execute(
+            '''SELECT * FROM list_scans WHERE shop_id=? AND status IN
+               ('in_progress','paused_no_progress','paused_owner','blocked_verify','interrupted')
+               ORDER BY id DESC LIMIT 1''', (shop_id,)).fetchone()
+        return dict(row) if row else None
+
+    def update_scan_resume(self, scan_id: int, *, run_id: int, status: str = 'in_progress') -> None:
+        with self.db:
+            self.db.execute(
+                'UPDATE list_scans SET run_id=?, status=?, resume_used=1 WHERE id=?',
+                (run_id, status, scan_id))
+
+    def record_list_screen(self, scan_id: int, *, screen_no: int, signature: str,
+                           cards: list[dict], end_marker: bool, evidence_id: int,
+                           unrecognized: int = 0, now: str | None = None) -> dict[str, Any]:
+        """同一事务写入屏幕与去重后的卡片；重复卡不新增，返回新增卡与重复计数。"""
+        ts = now or util.now_iso()
+        new_cards: list[dict] = []
+        repeat_cards = 0
+        with self.db:
+            existing_screen = self.db.execute(
+                'SELECT id FROM list_screens WHERE scan_id=? AND screen_no=?',
+                (scan_id, screen_no)).fetchone()
+            if existing_screen:
+                raise ValueError('列表屏号已存在，不允许覆盖历史屏幕')
+            self.db.execute(
+                '''INSERT INTO list_screens(scan_id, screen_no, signature, card_count,
+                   new_cards, end_marker, evidence_id, created_at) VALUES(?,?,?,?,?,?,?,?)''',
+                (scan_id, screen_no, signature, len(cards), 0, 1 if end_marker else 0,
+                 evidence_id, ts))
+            for card in cards:
+                key = card['card_key']
+                exists = self.db.execute(
+                    'SELECT id FROM list_cards WHERE scan_id=? AND card_key=?',
+                    (scan_id, key)).fetchone()
+                if exists:
+                    repeat_cards += 1
+                    continue
+                cur = self.db.execute(
+                    '''INSERT INTO list_cards(scan_id, screen_no, card_key, occurrence, col,
+                       tap_x, tap_y, title_raw, price_text, price_label, price_cents, sales_raw,
+                       extras_json, rank_raw, brand_hint, brand_evidence, status, evidence_id,
+                       created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)''',
+                    (scan_id, screen_no, key, int(card.get('occurrence', 1)), card.get('col', ''),
+                     int(card.get('tap_x') or 0), int(card.get('tap_y') or 0),
+                     card.get('title_raw', ''), card.get('price_text', ''), card.get('price_label', ''),
+                     card.get('price_cents'), card.get('sales_raw', ''),
+                     json.dumps(card.get('extras', []), ensure_ascii=False),
+                     card.get('rank_raw', ''), card.get('brand_hint', 'unknown'),
+                     card.get('brand_evidence', ''), evidence_id, ts, ts))
+                new_cards.append({**card, 'id': int(cur.lastrowid), 'evidence_id': evidence_id})
+            self.db.execute(
+                'UPDATE list_screens SET new_cards=? WHERE scan_id=? AND screen_no=?',
+                (len(new_cards), scan_id, screen_no))
+            stats = self.db.execute(
+                '''SELECT COUNT(*) AS n, COALESCE(SUM(occurrence),0) AS seen FROM list_cards
+                   WHERE scan_id=?''', (scan_id,)).fetchone()
+            self.db.execute(
+                '''UPDATE list_scans SET screens=?, cards_seen=?, cards_unique=?,
+                   unrecognized=unrecognized+?, end_marker=MAX(end_marker, ?) WHERE id=?''',
+                (screen_no, int(stats['seen'] or 0), int(stats['n'] or 0), int(unrecognized),
+                 1 if end_marker else 0, scan_id))
+        return {'new_cards': new_cards, 'repeat_cards': repeat_cards,
+                'cards_unique': len(new_cards), 'repeat_count': repeat_cards}
+
+    def update_scan_anchor(self, scan_id: int, *, anchor: dict[str, Any], stop_reason: str = '',
+                           screens: int | None = None) -> None:
+        with self.db:
+            self.db.execute(
+                'UPDATE list_scans SET anchor_json=?, stop_reason=? WHERE id=?',
+                (json.dumps(anchor, ensure_ascii=False), stop_reason[:300], scan_id))
+            if screens is not None:
+                self.db.execute('UPDATE list_scans SET screens=? WHERE id=?', (screens, scan_id))
+
+    def finish_list_scan(self, scan_id: int, status: str, *, end_marker: bool,
+                         gap_detected: bool, wall_ms: int = 0, stop_reason: str = '',
+                         anchor: dict[str, Any] | None = None, now: str | None = None) -> None:
+        ts = now or util.now_iso()
+        with self.db:
+            self.db.execute(
+                '''UPDATE list_scans SET status=?, finished_at=?, end_marker=?,
+                   gap_detected=?, wall_ms=?, stop_reason=?, anchor_json=COALESCE(?, anchor_json)
+                   WHERE id=?''',
+                (status, ts, 1 if end_marker else 0, 1 if gap_detected else 0, int(wall_ms),
+                 stop_reason[:300],
+                 json.dumps(anchor, ensure_ascii=False) if anchor is not None else None, scan_id))
+
+    def get_list_cards(self, scan_id: int, status: str | None = None) -> list[dict]:
+        sql = 'SELECT * FROM list_cards WHERE scan_id=?'
+        args: list[Any] = [scan_id]
+        if status:
+            sql += ' AND status=?'
+            args.append(status)
+        sql += ' ORDER BY id'
+        return [dict(r) for r in self.db.execute(sql, args)]
+
+    def update_card_resolution(self, card_id: int, status: str, *, product_id: int | None = None,
+                               note: str = '', now: str | None = None) -> None:
+        with self.db:
+            self.db.execute(
+                '''UPDATE list_cards SET status=?, product_id=COALESCE(?, product_id),
+                   resolution_note=?, updated_at=? WHERE id=?''',
+                (status, product_id, note[:300], now or util.now_iso(), card_id))
+
+    def get_list_screens(self, scan_id: int) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            'SELECT * FROM list_screens WHERE scan_id=? ORDER BY screen_no', (scan_id,))]
+
+    # ------------------------------------------------------------------ 商品/观察
+    def upsert_product(self, shop_id: int, *, item_id: str | None, temp_key: str = '',
+                       identity_status: str, brand_state: str, seller_id: str = '',
+                       title_display: str = '', title_source: str = '',
+                       title_quality: str = '', notes: str = '',
+                       now: str | None = None) -> int:
+        ts = now or util.now_iso()
+        item_id = (item_id or '').strip() or None
+        with self.db:
+            if item_id:
+                row = self.db.execute(
+                    'SELECT * FROM products WHERE shop_id=? AND item_id=?', (shop_id, item_id)).fetchone()
+            else:
+                row = self.db.execute(
+                    'SELECT * FROM products WHERE shop_id=? AND item_id IS NULL AND temp_key=?',
+                    (shop_id, temp_key)).fetchone() if temp_key else None
+            if row is None:
+                cur = self.db.execute(
+                    '''INSERT INTO products(shop_id, item_id, temp_key, identity_status, brand_state,
+                       seller_id, title_display, title_source, title_quality, first_seen_at,
+                       last_seen_at, notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    (shop_id, item_id, temp_key, identity_status, brand_state, seller_id,
+                     title_display, title_source, title_quality, ts, ts, notes))
+                return int(cur.lastrowid)
+            old = dict(row)
+            merged_identity = self._merge_identity(old['identity_status'], identity_status)
+            # 标题只在有完整详情标题时更新，绝不用列表截断标题覆盖
+            new_title = old['title_display']
+            new_title_source = old['title_source']
+            new_title_quality = old['title_quality']
+            if title_display and (title_source in ('intent_title', 'ui_title')
+                                  or not old['title_display']):
+                new_title = title_display
+                new_title_source = title_source
+                new_title_quality = title_quality
+            self.db.execute(
+                '''UPDATE products SET identity_status=?, brand_state=?, seller_id=?,
+                   title_display=?, title_source=?, title_quality=?, last_seen_at=?,
+                   notes=CASE WHEN ?<>'' THEN ? ELSE notes END WHERE id=?''',
+                (merged_identity, brand_state or old['brand_state'],
+                 seller_id or old['seller_id'], new_title, new_title_source, new_title_quality,
+                 ts, notes, notes[:500], old['id']))
+            return int(old['id'])
+
+    @staticmethod
+    def _merge_identity(old: str, new: str) -> str:
+        if old == 'conflict' or new == 'conflict':
+            return 'conflict'
+        if old == 'other_brand' or new == 'other_brand':
+            return 'other_brand'
+        if old == 'verified' or new == 'verified':
+            return 'verified'
+        return new or old
+
+    def record_product_observation(self, *, product_id: int, campaign_id: int, run_id: int,
+                                   identity_status: str, brand_state: str,
+                                   fields: dict[str, Any], evidence_id: int,
+                                   observation_kind: str = 'l1_initial',
+                                   fields_requested: Iterable[str] = (),
+                                   fields_unknown: Iterable[str] = (),
+                                   source_level: str = 'detail_ui_intent_whitelist',
+                                   unit_wall_ms: int | None = None, notes: str = '',
+                                   observed_at: str | None = None) -> int:
+        """追加一条 L1/刷新快照。未请求/未知字段写 NULL，不写空串覆盖历史有效值。"""
+        def j(name: str) -> str | None:
+            if name not in fields:
+                return None
+            val = fields.get(name)
+            if val is None:
+                return None
+            if isinstance(val, (list, dict)):
+                return json.dumps(val, ensure_ascii=False)
+            return str(val)
+
+        def nullable(name: str) -> Any:
+            return fields.get(name) if name in fields else None
+
+        with self.db:
+            cur = self.db.execute(
+                '''INSERT INTO product_observations(product_id, campaign_id, run_id, observed_at,
+                   observation_kind, identity_status, brand_state, title_full, title_source,
+                   title_raw_intent, title_nodes_raw_json, prices_json, display_price_cents,
+                   display_price_label, sales_raw, review_entry_raw, discounts_json,
+                   attributes_json, sku_hint, image_ref, source_level, fields_requested_json,
+                   fields_unknown_json, evidence_id, unit_wall_ms, notes)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (product_id, campaign_id, run_id, observed_at or util.now_iso(), observation_kind,
+                 identity_status, brand_state,
+                 j('title_full'), j('title_source'), j('title_raw_intent'),
+                 j('title_nodes_raw_json') if 'title_nodes_raw_json' in fields
+                 else (json.dumps(fields['title_nodes_raw'], ensure_ascii=False)
+                       if 'title_nodes_raw' in fields else None),
+                 j('prices_json') if 'prices_json' in fields
+                 else (json.dumps(fields['prices'], ensure_ascii=False) if 'prices' in fields else None),
+                 nullable('display_price_cents'), j('display_price_label'), j('sales_raw'),
+                 j('review_entry_raw'),
+                 j('discounts_json') if 'discounts_json' in fields
+                 else (json.dumps(fields['discounts'], ensure_ascii=False)
+                       if 'discounts' in fields else None),
+                 j('attributes_json') if 'attributes_json' in fields
+                 else (json.dumps(fields['attributes'], ensure_ascii=False)
+                       if 'attributes' in fields else None),
+                 j('sku_hint'), j('image_ref'), source_level,
+                 json.dumps(list(fields_requested), ensure_ascii=False),
+                 json.dumps(list(fields_unknown), ensure_ascii=False),
+                 evidence_id, unit_wall_ms, notes[:500]))
+        return int(cur.lastrowid)
+
+    def get_product(self, product_id: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM products WHERE id=?', (product_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_product_by_item(self, shop_id: int, item_id: str) -> dict | None:
+        row = self.db.execute('SELECT * FROM products WHERE shop_id=? AND item_id=?',
+                              (shop_id, item_id)).fetchone()
+        return dict(row) if row else None
+
+    def list_products(self, shop_id: int | None = None) -> list[dict]:
+        if shop_id is None:
+            rows = self.db.execute('SELECT * FROM products ORDER BY id')
+        else:
+            rows = self.db.execute('SELECT * FROM products WHERE shop_id=? ORDER BY id', (shop_id,))
+        return [dict(r) for r in rows]
+
+    def get_product_latest(self, product_id: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM v_product_latest WHERE product_id=?',
+                              (product_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_product_observations(self, product_id: int) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            'SELECT * FROM product_observations WHERE product_id=? ORDER BY id', (product_id,))]
+
+    def update_product_l2_status(self, product_id: int, status: str, note: str = '') -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE products SET l2_status=?, notes=CASE WHEN ?<>'' THEN ? ELSE notes END WHERE id=?",
+                (status, note, note[:500], product_id))
+
+    # ------------------------------------------------------------------ SKU 会话/计划/观察
+    def get_latest_sku_session(self, campaign_id: int, product_id: int) -> dict | None:
+        row = self.db.execute(
+            '''SELECT * FROM sku_sessions WHERE campaign_id=? AND product_id=?
+               ORDER BY session_no DESC LIMIT 1''', (campaign_id, product_id)).fetchone()
+        return dict(row) if row else None
+
+    def get_sku_session(self, session_id: int) -> dict | None:
+        row = self.db.execute('SELECT * FROM sku_sessions WHERE id=?', (session_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_plan_items(self, session_id: int) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            'SELECT * FROM sku_plan_items WHERE session_id=? ORDER BY seq', (session_id,))]
+
+    def create_sku_session(self, *, campaign_id: int, run_id: int, shop_id: int, product_id: int,
+                           entry_method: str, panel_opened: bool, target_min: int, target_max: int,
+                           resumed_from_session_id: int | None = None,
+                           now: str | None = None) -> int:
+        ts = now or util.now_iso()
+        with self.db:
+            row = self.db.execute(
+                'SELECT COALESCE(MAX(session_no),0) FROM sku_sessions WHERE campaign_id=? AND product_id=?',
+                (campaign_id, product_id)).fetchone()
+            session_no = int(row[0] or 0) + 1
+            cur = self.db.execute(
+                '''INSERT INTO sku_sessions(campaign_id, run_id, shop_id, product_id, session_no,
+                   resumed_from_session_id, entry_method, panel_opened, target_min, target_max,
+                   status, completion_status, started_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,'in_progress','not_started',?)''',
+                (campaign_id, run_id, shop_id, product_id, session_no, resumed_from_session_id,
+                 entry_method, 1 if panel_opened else 0, target_min, target_max, ts))
+        return int(cur.lastrowid)
+
+    def set_sku_plan(self, session_id: int, *, dimensions: list[dict], expected_counts: dict,
+                     validation: dict, plan: dict, plan_items: list[dict],
+                     inventory_evidence_id: int | None) -> None:
+        """在点击任何规格前持久化计划与候选组合。"""
+        now = util.now_iso()
+        with self.db:
+            self.db.execute(
+                '''UPDATE sku_sessions SET dimensions_json=?, expected_counts_json=?,
+                   validation_json=?, plan_json=?, planned_n=?, inventory_evidence_id=?
+                   WHERE id=?''',
+                (json.dumps(dimensions, ensure_ascii=False),
+                 json.dumps(expected_counts, ensure_ascii=False),
+                 json.dumps(validation, ensure_ascii=False),
+                 json.dumps(plan, ensure_ascii=False), int(plan.get('planned_n', 0)),
+                 inventory_evidence_id, session_id))
+            for item in plan_items:
+                self.db.execute(
+                    '''INSERT INTO sku_plan_items(session_id, seq, attrs_json, attrs_key,
+                       is_primary, role, status, updated_at)
+                       VALUES(?,?,?,?,?,?,'pending',?)''',
+                    (session_id, int(item['seq']), json.dumps(item['attrs'], ensure_ascii=False),
+                     item['attrs_key'], 1 if item.get('is_primary', True) else 0,
+                     item.get('role', ''), now))
+
+    def touch_sku_session_resume(self, session_id: int, *, run_id: int, inventory_evidence_id: int | None,
+                                 validation: dict | None = None) -> None:
+        with self.db:
+            self.db.execute(
+                '''UPDATE sku_sessions SET run_id=?, status='in_progress', resume_count=resume_count+1,
+                   inventory_evidence_id=COALESCE(?, inventory_evidence_id),
+                   validation_json=CASE WHEN ? IS NOT NULL THEN ? ELSE validation_json END
+                   WHERE id=?''',
+                (run_id, inventory_evidence_id,
+                 json.dumps(validation, ensure_ascii=False) if validation is not None else None,
+                 json.dumps(validation, ensure_ascii=False) if validation is not None else None,
+                 session_id))
+
+    def start_plan_attempt(self, plan_item_id: int) -> int:
+        """点击前登记一次尝试（返回累计次数）。异常中断后可由下次恢复继续。"""
+        with self.db:
+            self.db.execute(
+                '''UPDATE sku_plan_items SET attempts=attempts+1, status='attempting', updated_at=?
+                   WHERE id=?''', (util.now_iso(), plan_item_id))
+            row = self.db.execute('SELECT attempts FROM sku_plan_items WHERE id=?',
+                                  (plan_item_id,)).fetchone()
+        if row is None:
+            raise ValueError('计划项不存在')
+        return int(row[0])
+
+    def update_plan_item(self, plan_item_id: int, *, status: str, reason: str = '',
+                         last_price_result: str = '', observation_id: int | None = None) -> None:
+        with self.db:
+            row = self.db.execute('SELECT session_id FROM sku_plan_items WHERE id=?',
+                                  (plan_item_id,)).fetchone()
+            self.db.execute(
+                '''UPDATE sku_plan_items SET status=?, reason=?, last_price_result=?,
+                   observation_id=COALESCE(?, observation_id), updated_at=? WHERE id=?''',
+                (status, reason[:400], last_price_result,
+                 observation_id, util.now_iso(), plan_item_id))
+            if row:
+                self._refresh_coverage_locked(int(row[0]), final=False)
+
+    def get_existing_sku_observation(self, session_id: int, attrs_key: str) -> dict | None:
+        row = self.db.execute(
+            'SELECT * FROM sku_observations WHERE session_id=? AND attrs_key=?',
+            (session_id, attrs_key)).fetchone()
+        return dict(row) if row else None
+
+    def record_sku_observation(self, *, session_id: int, plan_item_id: int, campaign_id: int,
+                               run_id: int, shop_id: int, product_id: int,
+                               attrs: list[dict], attrs_key: str, selected_echo: str,
+                               selection_evidence: list[dict], quantity: int | None,
+                               package_spec: str, price_text_raw: str, price_label: str,
+                               price_cents: int | None, price_type: str, price_result: str,
+                               price_valid: bool, reason: str, condition_text: str,
+                               condition_observed: bool, screenshots: list[int] | str,
+                               evidence_id: int, sku_id: str = '') -> int:
+        """同一事务：观察插入 + 计划项更新 + 覆盖计数更新；幂等键防重。"""
+        now = util.now_iso()
+        attrs_json = json.dumps(attrs, ensure_ascii=False)
+        idem = util.sha256_text(f'{session_id}|{attrs_key}|qty=1|plan')
+        with self.db:
+            existing = self.db.execute(
+                'SELECT id FROM sku_observations WHERE session_id=? AND attrs_key=?',
+                (session_id, attrs_key)).fetchone()
+            if existing:
+                return int(existing[0])
+            cur = self.db.execute(
+                '''INSERT INTO sku_observations(session_id, campaign_id, run_id, shop_id, product_id,
+                   attrs_json, attrs_key, sku_id, key_kind, selected_echo, selection_evidence_json,
+                   quantity, package_spec, price_text_raw, price_label, price_cents, price_type,
+                   price_result, price_valid, reason, condition_text, condition_observed,
+                   screenshots_json, evidence_id, collected_at, idempotency_key)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (session_id, campaign_id, run_id, shop_id, product_id, attrs_json, attrs_key,
+                 sku_id, 'local_key', selected_echo,
+                 json.dumps(selection_evidence, ensure_ascii=False), quantity, package_spec,
+                 price_text_raw, price_label, price_cents, price_type, price_result,
+                 1 if price_valid else 0, reason[:500], condition_text,
+                 1 if condition_observed else 0,
+                 json.dumps(screenshots, ensure_ascii=False) if isinstance(screenshots, list)
+                 else screenshots,
+                 evidence_id, now, idem))
+            obs_id = int(cur.lastrowid)
+            self.db.execute(
+                '''UPDATE sku_plan_items SET status=?, reason=?, last_price_result=?,
+                   observation_id=?, updated_at=? WHERE id=?''',
+                (price_result if price_valid else self._plan_status_for(price_result),
+                 reason[:400], price_result, obs_id, now, plan_item_id))
+            self._refresh_coverage_locked(session_id, final=False)
+        return obs_id
+
+    @staticmethod
+    def _plan_status_for(price_result: str) -> str:
+        if price_result in ('out_of_stock', 'disabled'):
+            return price_result
+        if price_result in ('starting', 'range', 'conflict', 'pre_discount_only', 'incomplete',
+                            'context_lost', 'no_price', 'selection_mismatch'):
+            return 'invalid'
+        return 'invalid'
+
+    def _refresh_coverage_locked(self, session_id: int, *, final: bool) -> dict[str, Any]:
+        s = self.db.execute('SELECT * FROM sku_sessions WHERE id=?', (session_id,)).fetchone()
+        if s is None:
+            raise ValueError('SKU 会话不存在')
+        obs = self.db.execute(
+            '''SELECT COUNT(*) AS n,
+                      SUM(CASE WHEN price_valid=1 THEN 1 ELSE 0 END) AS valid_n,
+                      SUM(CASE WHEN price_result='out_of_stock' THEN 1 ELSE 0 END) AS oos_n,
+                      SUM(CASE WHEN price_result='disabled' THEN 1 ELSE 0 END) AS dis_n,
+                      SUM(CASE WHEN price_valid=0 AND price_result NOT IN ('out_of_stock','disabled')
+                          THEN 1 ELSE 0 END) AS inv_n
+               FROM sku_observations WHERE session_id=?''', (session_id,)).fetchone()
+        plan = self.db.execute(
+            '''SELECT COUNT(*) AS n, SUM(CASE WHEN attempts>0 THEN 1 ELSE 0 END) AS att
+               FROM sku_plan_items WHERE session_id=?''', (session_id,)).fetchone()
+        valid_n = int(obs['valid_n'] or 0)
+        oos_n = int(obs['oos_n'] or 0)
+        dis_n = int(obs['dis_n'] or 0)
+        inv_n = int(obs['inv_n'] or 0)
+        planned_n = int(s['planned_n'] or 0)
+        l2 = 'in_progress' if not final else s['completion_status']
+        mapping = {'complete': 'complete', 'limited_complete': 'limited_complete',
+                   'partial': 'partial', 'failed': 'failed'}
+        l2_status = mapping.get(l2, 'in_progress')
+        now = util.now_iso()
+        self.db.execute(
+            '''INSERT INTO product_sku_coverage(product_id, campaign_id, session_id, scope,
+               planned_n, attempted_n, observed_valid_n, observed_out_of_stock_n,
+               observed_disabled_n, observed_invalid_n, sellable_total, complete_claim,
+               l2_status, completion_status, note, updated_at)
+               VALUES(?,?,?,'representative_sample',?,?,?,?,?,?,NULL,0,?,?,?,?)
+               ON CONFLICT(campaign_id, product_id) DO UPDATE SET
+                 session_id=excluded.session_id, scope=excluded.scope, planned_n=excluded.planned_n,
+                 attempted_n=excluded.attempted_n, observed_valid_n=excluded.observed_valid_n,
+                 observed_out_of_stock_n=excluded.observed_out_of_stock_n,
+                 observed_disabled_n=excluded.observed_disabled_n,
+                 observed_invalid_n=excluded.observed_invalid_n,
+                 sellable_total=NULL, complete_claim=0, l2_status=excluded.l2_status,
+                 completion_status=excluded.completion_status, note=excluded.note,
+                 updated_at=excluded.updated_at''',
+            (s['product_id'], s['campaign_id'], session_id, planned_n, int(plan['att'] or 0),
+             valid_n, oos_n, dis_n, inv_n, l2_status, s['completion_status'],
+             'L2 代表性样本；sellable_total 仅全枚举校验通过时才有值，本阶段恒为 NULL', now))
+        return {'valid_n': valid_n, 'oos_n': oos_n, 'disabled_n': dis_n, 'invalid_n': inv_n,
+                'attempted_n': int(plan['att'] or 0), 'planned_n': planned_n,
+                'all_combos_resolved': self._all_combos_resolved_locked(session_id)}
+
+    def _all_combos_resolved_locked(self, session_id: int) -> bool:
+        row = self.db.execute(
+            '''SELECT COUNT(*) AS n, SUM(CASE WHEN status IN
+               ('valid','out_of_stock','disabled','invalid') THEN 1 ELSE 0 END) AS resolved
+               FROM sku_plan_items WHERE session_id=?''', (session_id,)).fetchone()
+        total_plan = int(row['n'] or 0)
+        dims = self.db.execute('SELECT dimensions_json FROM sku_sessions WHERE id=?',
+                               (session_id,)).fetchone()
+        try:
+            dims_list = json.loads(dims[0]) if dims else []
+        except Exception:
+            dims_list = []
+        total_space = 1
+        for d in dims_list:
+            total_space *= max(0, len(d.get('options') or []))
+        if total_plan == 0 or total_space == 0 or total_plan < total_space:
+            return False
+        return int(row['resolved'] or 0) == total_plan
+
+    def finalize_sku_session(self, session_id: int, *, status: str, completion_status: str,
+                             reason: str, issues: list[dict], evidence_id: int | None,
+                             wall_ms: int, stats: dict[str, Any] | None = None) -> dict[str, Any]:
+        now = util.now_iso()
+        with self.db:
+            self.db.execute(
+                '''UPDATE sku_sessions SET status=?, completion_status=?, reason=?,
+                   issues_json=?, evidence_id=?, finished_at=?, wall_ms=? WHERE id=?''',
+                (status, completion_status, reason[:800],
+                 json.dumps(issues, ensure_ascii=False), evidence_id, now, int(wall_ms), session_id))
+            cov = self._refresh_coverage_locked(session_id, final=True)
+            s = self.db.execute('SELECT product_id FROM sku_sessions WHERE id=?',
+                                (session_id,)).fetchone()
+            l2 = completion_status
+            self.db.execute(
+                'UPDATE products SET l2_status=? WHERE id=?', (l2, s['product_id']))
+        return cov
+
+    def get_sku_coverage(self, campaign_id: int, product_id: int) -> dict | None:
+        row = self.db.execute(
+            'SELECT * FROM product_sku_coverage WHERE campaign_id=? AND product_id=?',
+            (campaign_id, product_id)).fetchone()
+        return dict(row) if row else None
+
+    def get_resumable_sku_context(self, campaign_id: int, product_id: int) -> dict | None:
+        session = self.get_latest_sku_session(campaign_id, product_id)
+        if not session:
+            return None
+        cov = self.get_sku_coverage(campaign_id, product_id)
+        if cov and cov.get('l2_status') in ('complete', 'limited_complete'):
+            return None
+        items = self.get_plan_items(session['id'])
+        retryable = [it for it in items if self._plan_item_retryable(it)]
+        return {'session': session, 'coverage': cov, 'plan_items': items,
+                'retryable': retryable}
+
+    @staticmethod
+    def _plan_item_retryable(item: dict, max_attempts: int = 2) -> bool:
+        status = item.get('status')
+        attempts = int(item.get('attempts') or 0)
+        if status in ('pending', 'retry', 'attempting'):
+            return attempts < max_attempts
+        if status == 'failed':
+            return False
+        return False
+
+    def get_sku_observations(self, session_id: int | None = None,
+                             product_id: int | None = None) -> list[dict]:
+        sql = 'SELECT * FROM sku_observations WHERE 1=1'
+        args: list[Any] = []
+        if session_id is not None:
+            sql += ' AND session_id=?'
+            args.append(session_id)
+        if product_id is not None:
+            sql += ' AND product_id=?'
+            args.append(product_id)
+        sql += ' ORDER BY id'
+        return [dict(r) for r in self.db.execute(sql, args)]
+
+    def query_valid_prices(self, campaign_id: int | None = None) -> list[dict]:
+        sql = "SELECT * FROM v_valid_sku_prices WHERE identity_status='verified'"
+        args: list[Any] = []
+        if campaign_id is not None:
+            sql += ' AND campaign_id=?'
+            args.append(campaign_id)
+        sql += ' ORDER BY observation_id'
+        return [dict(r) for r in self.db.execute(sql, args)]
+
+    # ------------------------------------------------------------------ 计时/计数/事件查询
+    def record_timing(self, run_id: int, phase: str, duration_ms: int, *,
+                      started_at: str | None = None, note: str = '',
+                      unit_key: str = '') -> int:
+        if phase not in LEAF_PHASES:
+            raise ValueError('只允许记录互斥叶阶段：' + str(phase))
+        with self.db:
+            cur = self.db.execute(
+                '''INSERT INTO timing_events(run_id, phase, started_at, duration_ms, note, unit_key)
+                   VALUES(?,?,?,?,?,?)''',
+                (run_id, phase, started_at or util.now_iso(), max(0, int(duration_ms)),
+                 note[:200], unit_key))
+        return int(cur.lastrowid)
+
+    def list_timing(self, run_id: int) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            'SELECT * FROM timing_events WHERE run_id=? ORDER BY id', (run_id,))]
+
+    def timing_summary(self, run_id: int) -> dict[str, int]:
+        rows = self.db.execute(
+            'SELECT phase, SUM(duration_ms) AS ms FROM timing_events WHERE run_id=? GROUP BY phase',
+            (run_id,)).fetchall()
+        return {r['phase']: int(r['ms'] or 0) for r in rows}
+
+    def increment_counter(self, run_id: int, name: str, delta: int = 1) -> None:
+        with self.db:
+            self.db.execute(
+                '''INSERT INTO run_counters(run_id, name, value) VALUES(?,?,?)
+                   ON CONFLICT(run_id, name) DO UPDATE SET value=value+excluded.value''',
+                (run_id, name, int(delta)))
+
+    def get_counters(self, run_id: int) -> dict[str, int]:
+        return {r['name']: int(r['value']) for r in self.db.execute(
+            'SELECT name, value FROM run_counters WHERE run_id=? ORDER BY name', (run_id,))}
+
+    def run_events(self, run_id: int) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            'SELECT * FROM run_events WHERE run_id=? ORDER BY id', (run_id,))]
+
+    # ------------------------------------------------------------------ 汇总（只读口径）
+    def campaign_summary(self, campaign_id: int) -> dict[str, Any]:
+        products = [dict(r) for r in self.db.execute(
+            '''SELECT p.*, v.title_full, v.display_price_cents, v.display_price_label,
+                      v.latest_evidence_id
+               FROM products p LEFT JOIN v_product_latest v ON v.product_id=p.id
+               WHERE EXISTS (SELECT 1 FROM product_observations o
+                             WHERE o.product_id=p.id AND o.campaign_id=?)
+                  OR EXISTS (SELECT 1 FROM product_sku_coverage c
+                             WHERE c.product_id=p.id AND c.campaign_id=?)
+               ORDER BY p.id''', (campaign_id, campaign_id))]
+        scans = [dict(r) for r in self.db.execute(
+            'SELECT * FROM list_scans WHERE campaign_id=? ORDER BY id', (campaign_id,))]
+        runs = [dict(r) for r in self.db.execute(
+            'SELECT * FROM runs WHERE campaign_id=? ORDER BY id', (campaign_id,))]
+        obs = self.db.execute(
+            '''SELECT COUNT(*) AS n,
+                      SUM(CASE WHEN price_valid=1 THEN 1 ELSE 0 END) AS valid_n
+               FROM sku_observations WHERE campaign_id=?''', (campaign_id,)).fetchone()
+        by_result = {r['price_result']: int(r['n']) for r in self.db.execute(
+            '''SELECT price_result, COUNT(*) AS n FROM sku_observations
+               WHERE campaign_id=? GROUP BY price_result ORDER BY price_result''', (campaign_id,))}
+        coverage_rows = [dict(r) for r in self.db.execute(
+            'SELECT * FROM product_sku_coverage WHERE campaign_id=?', (campaign_id,))]
+        l2_counts: dict[str, int] = {}
+        for row in coverage_rows:
+            key = row['l2_status']
+            l2_counts[key] = l2_counts.get(key, 0) + 1
+        identity_counts: dict[str, int] = {}
+        for p in products:
+            key = p['identity_status']
+            identity_counts[key] = identity_counts.get(key, 0) + 1
+        ev = self.db.execute(
+            '''SELECT kind, COUNT(*) AS n FROM raw_evidence WHERE campaign_id=? GROUP BY kind
+               ORDER BY kind''', (campaign_id,)).fetchall()
+        evidence_counts = {r['kind']: int(r['n']) for r in ev}
+        shots = self.db.execute(
+            "SELECT COUNT(*) AS n FROM raw_evidence WHERE campaign_id=? AND file_path<>''",
+            (campaign_id,)).fetchone()
+        valid_prices = self.query_valid_prices(campaign_id)
+        # 按商品聚合有效报价（仅 valid、仅 verified），不把样本区间当全量区间
+        by_product: dict[int, list[int]] = {}
+        for v in valid_prices:
+            by_product.setdefault(int(v['product_id']), []).append(int(v['price_cents']))
+        price_ranges = []
+        for pid, cents in sorted(by_product.items()):
+            p = next((x for x in products if x['id'] == pid), None)
+            price_ranges.append({
+                'product_id': pid, 'item_id': p['item_id'] if p else '',
+                'valid_n': len(cents), 'min_cents': min(cents), 'max_cents': max(cents),
+                'sample_only': True,
+            })
+        counters = {}
+        for r in runs:
+            counters[str(r['id'])] = self.get_counters(r['id'])
+            counters[str(r['id'])]['_wall_ms'] = r['wall_ms']
+            counters[str(r['id'])]['_timing_ms'] = sum(self.timing_summary(r['id']).values())
+        return {
+            'schema_version': self.schema_version(),
+            'campaign_id': campaign_id,
+            'runs': runs,
+            'scans': scans,
+            'identity_counts': identity_counts,
+            'product_count': len(products),
+            'sku_observations_total': int(obs['n'] or 0),
+            'sku_valid_total': int(obs['valid_n'] or 0),
+            'sku_by_result': by_result,
+            'l2_status_counts': l2_counts,
+            'coverage': coverage_rows,
+            'valid_price_products': price_ranges,
+            'evidence_counts': evidence_counts,
+            'screenshot_count': int(shots['n'] or 0),
+            'counters': counters,
+        }

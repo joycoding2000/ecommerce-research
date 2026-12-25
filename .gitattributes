@@ -1,0 +1,17 @@
+# 行尾规范：仓库内统一存储 LF；Windows 脚本检出为 CRLF
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.xlsx binary
+*.zip binary
+*.sqlite binary
+*.sqlite3 binary
+*.db binary

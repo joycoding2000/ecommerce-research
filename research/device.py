@@ -1,0 +1,395 @@
+"""设备访问抽象与安全闸门。
+
+- 真机只走 ADB + uiautomator XML + 本机 OCR；不切换自动化框架。
+- SafetyGate 在任何一次读取/动作抛出 AccessBlocked 后立即锁死；之后所有调用在本地拒绝，
+  不再触达底层设备（保证验证页后零后续设备动作）。
+- 区域截图只在内存裁剪，只返回必要小图字节；不保存整屏截图。
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import time
+from io import BytesIO
+from typing import Any
+
+from ui import AccessBlocked, BLOCK_RE, UI, parse_ui
+
+TAOBAO_PACKAGE = 'com.taobao.taobao'
+ACTIVITY_SHOP = 'ShopActivity'
+ACTIVITY_DETAIL = 'TTDetailActivity'
+VERIFY_ACTIVITIES = ('Ext2ContainerActivity', 'AlibcLoginActivity')
+
+DEVICE_COUNTER_KEYS = ('act_info', 'dump_ui', 'capture_ocr', 'screencap', 'tap', 'swipe',
+                       'back', 'start_url', 'region_png', 'gallery_tap')
+
+
+def is_access_blocked(exc: BaseException) -> bool:
+    return isinstance(exc, AccessBlocked) or 'AccessBlocked' in [c.__name__ for c in type(exc).__mro__]
+
+
+def is_verify_activity(short: str) -> bool:
+    return bool(short) and (short in VERIFY_ACTIVITIES or 'Security' in short
+                            or 'Verify' in short or 'Captcha' in short)
+
+
+class DeviceStopped(RuntimeError):
+    """安全闸门已锁死后的本地拒绝（不产生设备动作）。"""
+
+
+class SafetyGate:
+    """包裹任意设备接口：AccessBlocked 后锁死；记录阻断后的非法调用次数。"""
+
+    def __init__(self, device):
+        self.device = device
+        self.blocked = False
+        self.block_reason = ''
+        self.post_block_calls = 0
+        self.call_count = 0
+
+    def mark_blocked(self, reason: str) -> None:
+        self.blocked = True
+        self.block_reason = reason or 'AccessBlocked'
+
+    def _invoke(self, name: str, *args, **kwargs):
+        if self.blocked:
+            self.post_block_calls += 1
+            raise DeviceStopped('安全验证/访问限制后设备已锁死，拒绝后续动作：' + name)
+        self.call_count += 1
+        try:
+            return getattr(self.device, name)(*args, **kwargs)
+        except AccessBlocked as exc:
+            self.mark_blocked(str(exc))
+            raise
+        except Exception as exc:
+            if is_access_blocked(exc):
+                self.mark_blocked(str(exc))
+            raise
+
+    def preflight_check(self):
+        return self._invoke('preflight_check')
+
+    def act_info(self):
+        return self._invoke('act_info')
+
+    def current_activity_short(self) -> str:
+        return self._invoke('current_activity_short')
+
+    def dump_ui(self, *args, **kwargs):
+        return self._invoke('dump_ui', *args, **kwargs)
+
+    def capture_ocr(self):
+        return self._invoke('capture_ocr')
+
+    def tap(self, x: int, y: int):
+        return self._invoke('tap', x, y)
+
+    def swipe(self, *args, **kwargs):
+        return self._invoke('swipe', *args, **kwargs)
+
+    def back(self):
+        return self._invoke('back')
+
+    def start_url(self, url: str):
+        return self._invoke('start_url', url)
+
+    def capture_region_png(self, kind: str, bounds):
+        return self._invoke('capture_region_png', kind, bounds)
+
+    def open_sku_adapter(self, detail_ui, shop, item_id: str, *,
+                         allow_cart_fallback: bool = False):
+        return self._invoke('open_sku_adapter', detail_ui, shop, item_id, gate=self,
+                            allow_cart_fallback=allow_cart_fallback)
+
+    def wait_detail_ui(self, *args, **kwargs):
+        return self._invoke('wait_detail_ui', *args, **kwargs)
+
+    def collect_detail_extras(self, *args, **kwargs):
+        return self._invoke('collect_detail_extras', *args, **kwargs)
+
+
+class AdbDevice:
+    """真机实现（ADB + uiautomator + Windows OCR）。"""
+
+    def __init__(self, adb_path: str | None = None):
+        import core  # 仅复用纯设备发现函数，不触碰旧库
+        self.adb = adb_path or core.find_adb()
+        if not self.adb:
+            raise ValueError('未找到 adb；请配置 ADB_PATH 或安装 Android Platform-Tools')
+        core.ensure_single_device(self.adb)
+        self.counters: dict[str, int] = {k: 0 for k in DEVICE_COUNTER_KEYS}
+
+    def _run(self, args: list[str], timeout: int = 25) -> bytes:
+        try:
+            res = subprocess.run([self.adb] + args, capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f'ADB 调用失败：{type(exc).__name__}') from exc
+        if res.returncode != 0 and not res.stdout:
+            raise ValueError('ADB 调用返回失败：' + res.stderr.decode('utf-8', 'replace')[:120])
+        return res.stdout
+
+    def _text(self, args: list[str], timeout: int = 25) -> str:
+        return self._run(args, timeout=timeout).decode('utf-8', 'replace')
+
+    def act_info(self) -> dict:
+        self.counters['act_info'] += 1
+        out = self._text(['shell', 'dumpsys', 'activity', 'activities'])
+        lines = out.splitlines()
+        pkg = act = intent = ''
+        for i, line in enumerate(lines):
+            m = re.search(r'topResumedActivity=ActivityRecord\{\S+ \S+ ([^/\s]+)/([^\s}]+)', line)
+            if not m:
+                continue
+            pkg, act = m.group(1), m.group(2)
+            for j in range(i + 1, min(len(lines), i + 40)):
+                s = lines[j].strip()
+                if s.startswith('Intent {'):
+                    intent = s
+                    break
+                if s.startswith('* Hist') and j > i + 1:
+                    break
+            break
+        return {'package': pkg, 'activity': act, 'short': act.rsplit('.', 1)[-1] if act else '',
+                'intent': intent}
+
+    def current_activity_short(self) -> str:
+        return self.act_info().get('short', '')
+
+    def assert_not_blocked_activity(self, info: dict | None = None) -> dict:
+        info = info or self.act_info()
+        if is_verify_activity(info.get('short', '')):
+            raise AccessBlocked(f"安全验证页面：{info.get('short')}")
+        return info
+
+    def dump_ui(self, attempts: int = 2) -> UI | None:
+        self.counters['dump_ui'] += 1
+        raw = b''
+        for _ in range(max(1, int(attempts))):
+            out = self._text(['shell', 'uiautomator', 'dump', '/sdcard/window_dump.xml'])
+            if 'dumped to' in out.lower():
+                raw = self._run(['exec-out', 'cat', '/sdcard/window_dump.xml'])
+            try:
+                self._run(['shell', 'rm', '-f', '/sdcard/window_dump.xml'])
+            except Exception:
+                pass
+            if b'<hierarchy' in raw:
+                try:
+                    ui = parse_ui(raw)
+                    if ui.words():
+                        self.assert_not_blocked_activity()
+                        if BLOCK_RE.search(' '.join(ui.words())):
+                            m = BLOCK_RE.search(' '.join(ui.words()))
+                            raise AccessBlocked(m.group(0) if m else '页面验证关键字')
+                        return ui
+                except AccessBlocked:
+                    raise
+                except ValueError:
+                    pass
+            time.sleep(0.3)
+        return None
+
+    def capture_ocr(self):
+        import ocr
+        from ocr import compact
+        self.counters['capture_ocr'] += 1
+        self.counters['screencap'] += 1
+        png = self._run(['exec-out', 'screencap', '-p'], timeout=20)
+        if not png:
+            raise ValueError('截图失败')
+        res = ocr.recognize_png(png)
+        joined = ''.join(compact(ln.text) for ln in res.lines)
+        m = BLOCK_RE.search(joined)
+        if m:
+            raise AccessBlocked(m.group(0))
+        res.image_png = png  # 仅内存像素判定；不落盘、不写数据库
+        return res
+
+    @staticmethod
+    def _ocr_text_center(res, target: str):
+        """在 OCR 行/词框里查找目标文字（如“图集”）的中心；合并词按字宽比例估算位置。"""
+        def _sub_center(text, x, y, w, h):
+            c = re.sub(r'\s+', '', str(text or ''))
+            if target not in c:
+                return None
+            n = len(c)
+            pos = c.index(target)
+            start = x + w * pos / n
+            end = x + w * (pos + len(target)) / n
+            return int((start + end) / 2), int(y + h / 2)
+
+        for ln in getattr(res, 'lines', None) or []:
+            words = list(getattr(ln, 'words', None) or [])
+            for i in range(len(words)):
+                acc = ''
+                boxes = []
+                for j in range(i, min(len(words), i + 6)):
+                    w = words[j]
+                    acc += re.sub(r'\s+', '', str(w.get('t', '')))
+                    boxes.append(w)
+                    if acc == target:
+                        x1 = min(int(b['x']) for b in boxes)
+                        y1 = min(int(b['y']) for b in boxes)
+                        x2 = max(int(b['x']) + int(b['w']) for b in boxes)
+                        y2 = max(int(b['y']) + int(b['h']) for b in boxes)
+                        return (x1 + x2) // 2, (y1 + y2) // 2
+                    if not target.startswith(acc):
+                        break
+            for w in words:
+                cc = _sub_center(w.get('t', ''), int(w.get('x', 0)), int(w.get('y', 0)),
+                                 int(w.get('w', 0)), int(w.get('h', 0)))
+                if cc:
+                    return cc
+            cc = _sub_center(ln.text, ln.x, ln.y, ln.w, ln.h)
+            if cc:
+                return cc
+        return None
+
+    def _tap_static_gallery_if_any(self) -> bool:
+        """详情页视频播放会导致 uiautomator dump 等 idle 超时；仅点击“图集”切静态图。"""
+        try:
+            res = self.capture_ocr()
+        except AccessBlocked:
+            raise
+        except Exception:
+            return False
+        center = self._ocr_text_center(res, '图集')
+        if center is None:
+            return False
+        x, y = center
+        if not (820 <= x <= 1060 and 1250 <= y <= 1500):
+            return False
+        self.tap(x, y)
+        self.counters['gallery_tap'] += 1
+        time.sleep(0.9)
+        return True
+
+    def wait_detail_ui(self, timeout: float = 22.0) -> UI | None:
+        """进入详情页后等待并取得可读 UI；视频页先切“图集”静态图以缩短 dump。"""
+        deadline = time.monotonic() + max(3.0, float(timeout))
+        last: UI | None = None
+        tried_gallery = False
+        first = True
+        while time.monotonic() < deadline:
+            info = self.act_info()
+            short = info.get('short', '')
+            if is_verify_activity(short):
+                raise AccessBlocked('安全验证页面：' + short)
+            if short != ACTIVITY_DETAIL:
+                return last
+            ui = self.dump_ui(attempts=1)
+            if ui is not None:
+                words = ui.words()
+                if words:
+                    joined = ' '.join(words)
+                    if BLOCK_RE.search(joined):
+                        m = BLOCK_RE.search(joined)
+                        raise AccessBlocked(m.group(0) if m else '页面验证关键字')
+                    last = ui
+                    if any(k in joined for k in ('加入购物车', '领券购买', '优惠后', '已售', '¥', '￥')):
+                        return ui
+            else:
+                if not tried_gallery:
+                    tried_gallery = True
+                    self._tap_static_gallery_if_any()
+                time.sleep(0.5)
+            first = False
+        return last
+
+    def collect_detail_extras(self, max_swipes: int = 2) -> dict:
+        """详情页有限向下滚动补采评价数量/参数/图文卖点原文，随后反向滑动回到顶部。
+
+        只读操作；不点击任何按钮。保存内容仅限解析后的短字段，不保存用户评价昵称/正文。
+        """
+        from ocr import compact
+        from . import parsing
+        ui_words: list[str] = []
+        ocr_lines: list[str] = []
+        swiped = 0
+        for _ in range(max(1, int(max_swipes))):
+            self.swipe(540, 1900, 540, 900, 450)
+            swiped += 1
+            time.sleep(0.45)
+            try:
+                res = self.capture_ocr()
+                ocr_lines.extend(compact(ln.text) for ln in (res.lines or []) if compact(ln.text))
+            except AccessBlocked:
+                raise
+            except Exception:
+                pass
+            try:
+                ui = self.dump_ui(attempts=1)
+                if ui:
+                    ui_words.extend(ui.words())
+            except AccessBlocked:
+                raise
+            except Exception:
+                pass
+        for _ in range(swiped):
+            self.swipe(540, 900, 540, 1900, 400)
+            time.sleep(0.3)
+        extras = parsing.parse_detail_scroll_extras(ui_words, ocr_lines)
+        extras['screens'] = swiped
+        extras['ocr_line_count'] = len(ocr_lines)
+        extras['ui_word_count'] = len(ui_words)
+        return extras
+
+    def preflight_check(self) -> dict:
+        info = self.assert_not_blocked_activity()
+        try:
+            self.capture_ocr()
+        except AccessBlocked:
+            raise
+        except Exception:
+            pass
+        return info
+
+    def start_url(self, url: str) -> None:
+        self._text(['shell', 'am', 'start', '-a', 'android.intent.action.VIEW',
+                    '-d', url, '-p', TAOBAO_PACKAGE])
+        time.sleep(1.5)
+
+    def tap(self, x: int, y: int) -> None:
+        self.counters['tap'] += 1
+        self._text(['shell', 'input', 'tap', str(int(x)), str(int(y))])
+        time.sleep(0.35)
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: int = 420) -> None:
+        self.counters['swipe'] += 1
+        self._text(['shell', 'input', 'swipe', str(int(x1)), str(int(y1)),
+                    str(int(x2)), str(int(y2)), str(int(duration))])
+        time.sleep(0.5)
+
+    def back(self) -> None:
+        self.counters['back'] += 1
+        self._text(['shell', 'input', 'keyevent', '4'])
+        time.sleep(0.4)
+
+    def capture_region_png(self, kind: str, bounds) -> bytes:
+        if not bounds or len(bounds) != 4:
+            raise ValueError('缺少必要区域 bounds，拒绝保存整屏截图')
+        self.counters['region_png'] += 1
+        self.counters['screencap'] += 1
+        png = self._run(['exec-out', 'screencap', '-p'], timeout=20)
+        try:
+            from PIL import Image
+        except Exception as exc:
+            raise ValueError('缺少 PIL，无法裁剪区域截图（拒绝退化为整屏截图）') from exc
+        img = Image.open(BytesIO(png)).convert('RGB')
+        x1, y1, x2, y2 = [int(v) for v in bounds]
+        x1 = max(0, min(img.width - 1, x1)); y1 = max(0, min(img.height - 1, y1))
+        x2 = max(x1 + 1, min(img.width, x2)); y2 = max(y1 + 1, min(img.height, y2))
+        crop = img.crop((x1, y1, x2, y2))
+        bio = BytesIO()
+        crop.save(bio, format='PNG')
+        data = bio.getvalue()
+        from .evidence import png_size
+        w, h = png_size(data)
+        if w >= 1000 and h >= 2000:
+            raise ValueError('区域裁剪结果仍为整屏，拒绝保存')
+        return data
+
+    def open_sku_adapter(self, detail_ui, shop, item_id: str, gate=None, *,
+                         allow_cart_fallback: bool = False):
+        from .sku_real_page import RealPageSkuAdapter
+        return RealPageSkuAdapter(gate or self, detail_ui, shop, item_id,
+                                  allow_cart_fallback=allow_cart_fallback)

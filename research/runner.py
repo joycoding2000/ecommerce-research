@@ -1,0 +1,1034 @@
+"""有界采集编排：店铺身份确认 → 列表发现（检查点）→ L1 详情 → L2 代表性 SKU → 返回列表。
+
+安全/恢复原则：
+- 任一步遇 AccessBlocked：立即停止全部设备动作（不返回/不重试/不关面板），
+  当前 run 记 blocked_verify，保存已有证据与断点，等待 Owner。
+- 异常硬终止后 run 可能停在 running；下次启动先按心跳标 interrupted_unknown，
+  不自动续跑；Owner 显式发起新 run 后才按检查点续接。
+- 列表屏幕/卡片、L1 观察、SKU 组合逐条及时持久化；中断后不重复已完成组合/L1。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from typing import Any, Callable
+
+from ui import AccessBlocked, BLOCK_RE
+
+from . import parsing, sku, util
+from .device import SafetyGate, is_access_blocked, is_verify_activity
+from .store import Store
+from .timing import TimingRecorder
+
+
+class ShopIdentityError(RuntimeError):
+    """店铺身份无法确认或与配置冲突；必须暂停等 Owner。"""
+
+
+class RunLockedError(RuntimeError):
+    """已有活跃 run（单设备锁）。"""
+
+
+def _ocr_joined(res) -> str:
+    return ''.join(util.compact(ln.text) for ln in (getattr(res, 'lines', None) or []))
+
+
+def _check_ocr_blocked(res) -> None:
+    m = BLOCK_RE.search(_ocr_joined(res))
+    if m:
+        raise AccessBlocked(m.group(0))
+
+
+class Runner:
+    def __init__(self, store: Store, evidence, device, *, clock: Callable[[], float] = util.monotonic,
+                 now_fn: Callable[[], str] = util.now_iso, sleep_fn: Callable[[float], None] = time.sleep,
+                 stale_after_seconds: float = 180.0, allow_cart_fallback: bool = False):
+        self.store = store
+        self.evidence = evidence
+        self.gate = device if isinstance(device, SafetyGate) else SafetyGate(device)
+        self.clock = clock
+        self.now_fn = now_fn
+        self.sleep = sleep_fn
+        self.stale_after_seconds = float(stale_after_seconds)
+        # “加入购物车”仅作为 Owner 已确认的无写入兜底：默认关闭，需显式开启
+        self.allow_cart_fallback = bool(allow_cart_fallback)
+
+    # ------------------------------------------------------------------ 公共入口
+    def run(self, campaign_id: int, slot: int, *, max_products: int = 20,
+            max_seconds: float = 900.0, mode: str = 'l1_l2', resume: bool = True,
+            stale_after_seconds: float | None = None,
+            direct_items: list[str] | None = None) -> dict[str, Any]:
+        campaign = self.store.get_campaign(campaign_id)
+        if not campaign:
+            raise ValueError(f'campaign 不存在：{campaign_id}')
+        shop = self.store.get_shop(slot)
+        if not shop:
+            raise ValueError(f'店铺槽位 {slot} 未配置：请先 add-shop')
+        direct_items = [str(x).strip() for x in (direct_items or []) if str(x).strip()]
+        if direct_items:
+            for it in direct_items:
+                if not re.fullmatch(r'\d{5,24}', it):
+                    raise ValueError(f'定向商品 ID 非法：{it!r}（仅支持数字商品 ID）')
+            max_products = min(int(max_products), len(direct_items)) if max_products else len(direct_items)
+        threshold = self.stale_after_seconds if stale_after_seconds is None else float(stale_after_seconds)
+        now = self.now_fn()
+        marked = self.store.mark_stale_runs(now, threshold_seconds=threshold)
+        running = self.store.list_running_runs()
+        if running:
+            ids = ','.join(str(r['id']) for r in running)
+            raise RunLockedError(f'已有活跃运行 run={ids}（单设备锁）；如为陈旧运行请等待心跳超时后重试')
+        wall_start = self.clock()
+        stats_start = self._metrics_snapshot()
+        run_id = self.store.create_run(
+            campaign_id, shop['id'], mode=mode, max_products=max_products,
+            max_seconds=max_seconds, pid=os.getpid(), now=now)
+        timing = TimingRecorder(self.store, run_id, clock=self.clock, now_fn=self.now_fn,
+                                unit_key=f'run:{run_id}')
+        ctx: dict[str, Any] = {
+            'run_id': run_id, 'campaign_id': campaign_id, 'campaign': campaign, 'shop': shop,
+            'timing': timing, 'products_processed': 0, 'consecutive_detail_failures': 0,
+            'scan_id': None, 'l1_complete': False, 'l1_status': 'not_started',
+            'items_processed': [], 'marked_stale_before': marked, 'blocked': False,
+            'last_context': {},
+        }
+        summary: dict[str, Any] = {
+            'run_id': run_id, 'campaign_id': campaign_id, 'shop': shop['name'],
+            'mode': mode, 'status': 'running', 'stop_code': '', 'stop_detail': '',
+            'marked_stale_runs': marked,
+        }
+        try:
+            self.gate.preflight_check()
+            if direct_items:
+                result = self._run_direct_impl(
+                    ctx, direct_items, max_products=max_products, max_seconds=max_seconds,
+                    mode=mode, timing=timing)
+            else:
+                result = self._run_impl(ctx, max_products=max_products, max_seconds=max_seconds,
+                                        mode=mode, resume=resume, timing=timing)
+            wall_ms = max(0, int((self.clock() - wall_start) * 1000))
+            status = result['status']
+            summary.update(result)
+            summary['status'] = status
+            summary['scan_id'] = ctx.get('scan_id')
+            summary['items'] = ctx.get('items_processed', [])
+            summary['product_timings'] = ctx.get('product_timings', [])
+            summary['l2'] = ctx.get('l2_summaries', [])
+            summary['l1_complete'] = ctx.get('l1_complete', False)
+            summary['l1_status'] = ctx.get('l1_status', 'not_started')
+            summary['wall_ms'] = wall_ms
+            summary['counters'] = self.store.get_counters(run_id)
+            summary['device_stats'] = self._metrics_diff(stats_start)
+            summary['timing'] = self.store.timing_summary(run_id)
+            summary['timing_sum_ms'] = sum(summary['timing'].values())
+            if status == 'completed_slice':
+                self.store.finish_run(run_id, 'completed_slice', stop_code=result.get('stop_code', ''),
+                                      stop_detail=result.get('stop_detail', ''), wall_ms=wall_ms,
+                                      summary=summary, now=self.now_fn())
+            else:
+                self.store.finish_run(run_id, 'paused_owner', stop_code=result.get('stop_code', ''),
+                                      stop_detail=result.get('stop_detail', ''), wall_ms=wall_ms,
+                                      summary=summary, now=self.now_fn())
+            return summary
+        except AccessBlocked as exc:
+            self.gate.mark_blocked(str(exc))
+            # 阻断后零设备调用：只写数据库证据/状态
+            wall_ms = max(0, int((self.clock() - wall_start) * 1000))
+            self.store.increment_counter(run_id, 'blocked_verify', 1)
+            ctx['blocked'] = True
+            db_errors: list[str] = []
+            try:
+                ev_id = self.evidence.record_json(
+                    'blocked_page',
+                    {'reason': str(exc)[:300],
+                     'activity_short': ctx.get('last_context', {}).get('activity_short', ''),
+                     'note': '检测到登录/安全验证/访问限制后立即停止设备操作；未保存账号或整屏敏感信息'},
+                    source='safety_gate', campaign_id=campaign_id, run_id=run_id,
+                    shop_id=shop['id'], product_id=None, note='安全验证/访问受限暂停证据')
+                summary['blocked_evidence_id'] = ev_id
+            except Exception as db_exc:
+                # 不静默吞掉数据库写入异常：记录并继续尽力结算运行状态，最后显式报错
+                db_errors.append(f"blocked evidence: {type(db_exc).__name__}: {db_exc}")
+                summary['blocked_evidence_error'] = db_errors[-1]
+            self.store.record_run_event(run_id, 'blocked_verify', outcome='stopped',
+                                        reason_code='access_blocked', detail=str(exc)[:300],
+                                        now=self.now_fn())
+            summary.update({
+                'status': 'blocked_verify', 'stop_code': 'access_blocked',
+                'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
+                'counters': self.store.get_counters(run_id),
+                'device_stats': self._metrics_diff(stats_start),
+                'timing': self.store.timing_summary(run_id),
+                'blocked_evidence_id': summary.get('blocked_evidence_id'),
+            })
+            summary['timing_sum_ms'] = sum(summary['timing'].values())
+            self.store.finish_run(run_id, 'blocked_verify', stop_code='access_blocked',
+                                  stop_detail=str(exc)[:500], wall_ms=wall_ms,
+                                  summary=summary, now=self.now_fn())
+            if db_errors:
+                raise RuntimeError('阻断状态证据落库失败：' + '；'.join(db_errors))
+            return summary
+        except ShopIdentityError as exc:
+            wall_ms = max(0, int((self.clock() - wall_start) * 1000))
+            self.store.record_run_event(run_id, 'shop_identity_failed', outcome='paused',
+                                        reason_code='shop_identity', detail=str(exc)[:300],
+                                        now=self.now_fn())
+            summary.update({'status': 'paused_owner', 'stop_code': 'shop_identity',
+                            'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
+                            'counters': self.store.get_counters(run_id),
+                            'device_stats': self._metrics_diff(stats_start),
+                            'timing': self.store.timing_summary(run_id)})
+            self.store.finish_run(run_id, 'paused_owner', stop_code='shop_identity',
+                                  stop_detail=str(exc)[:500], wall_ms=wall_ms,
+                                  summary=summary, now=self.now_fn())
+            return summary
+        finally:
+            pass
+
+    # ------------------------------------------------------------------ 指标快照
+    @staticmethod
+    def _metrics_snapshot() -> dict:
+        import ocr as ocr_mod
+        return {'ocr': ocr_mod.stats_snapshot()}
+
+    def _metrics_diff(self, start: dict) -> dict:
+        import ocr as ocr_mod
+        dev = getattr(self.gate.device, 'counters', None) or {}
+        out: dict[str, Any] = {'device': {k: int(v) for k, v in dev.items()}}
+        cur = ocr_mod.stats_snapshot()
+        prev = (start or {}).get('ocr') or {}
+        out['ocr'] = {
+            'recognize_calls': int(cur.get('recognize_calls', 0) - prev.get('recognize_calls', 0)),
+            'recognize_ms': round(float(cur.get('recognize_ms', 0.0) - prev.get('recognize_ms', 0.0)), 1),
+        }
+        return out
+
+    def _wait_short_activity(self, expected, tries: int = 8):
+        info = self.gate.act_info()
+        for _ in range(max(0, tries)):
+            if info.get('short', '') in expected:
+                return info
+            self.sleep(0.15)
+            info = self.gate.act_info()
+        return info
+
+    # ------------------------------------------------------------------ 实现
+    def _run_impl(self, ctx: dict, *, max_products: int, max_seconds: float, mode: str,
+                  resume: bool, timing: TimingRecorder) -> dict[str, Any]:
+        store = self.store
+        gate = self.gate
+        campaign_id = ctx['campaign_id']
+        run_id = ctx['run_id']
+        shop = ctx['shop']
+        deadline = self.clock() + float(max_seconds)
+        seen_safe = 0
+
+        def check_limits() -> bool:
+            return (ctx['products_processed'] >= int(max_products)
+                    or self.clock() >= deadline)
+
+        def check_safe_info(info: dict) -> dict:
+            ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
+            if is_verify_activity(info.get('short', '')):
+                raise AccessBlocked('安全验证页面：' + info.get('short', ''))
+            return info
+
+        # 1) 尝试原地续扫或重新定位店铺
+        scan = store.get_resumable_scan(shop['id']) if resume else None
+        resumed_in_place = False
+        res = None
+        if scan:
+            try:
+                info = check_safe_info(gate.act_info())
+                if info.get('short') == 'ShopActivity':
+                    with timing.phase('ocr_list', 'resume anchor OCR'):
+                        cand = gate.capture_ocr()
+                    _check_ocr_blocked(cand)
+                    anchor = json.loads(scan.get('anchor_json') or '{}')
+                    saved_sig = anchor.get('screen_sig') or ''
+                    cur_sig = parsing.list_signature(cand.lines)
+                    if (saved_sig and cur_sig == saved_sig and parsing.is_list_ocr(cand.lines)
+                            and self._shop_context_matches(info, cand, shop)):
+                        resumed_in_place = True
+                        res = cand
+                        ctx['scan_id'] = int(scan['id'])
+                        store.update_scan_resume(scan['id'], run_id=run_id, status='in_progress')
+                        timing.counter('scan_resumed_in_place')
+                        store.record_run_event(run_id, 'scan_resume', unit_key=f"scan:{scan['id']}",
+                                               outcome='in_place', reason_code='anchor_match',
+                                               now=self.now_fn())
+            except AccessBlocked:
+                raise
+            except Exception:
+                resumed_in_place = False
+        if not resumed_in_place:
+            # 2) 打开店铺并核对身份与店铺页 ID/卖家 ID
+            with timing.phase('navigation', 'open shop url'):
+                gate.start_url(shop['url'])
+            self.sleep(0.05)
+            shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
+            ctx['shop'] = shop
+            if check_limits_wall_only(self.clock(), deadline):
+                return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                        'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+            res = self._enter_all_items(ctx, shop, timing)
+            old_scan_id = int(scan['id']) if scan else None
+            if scan:
+                store.finish_list_scan(
+                    scan['id'], 'rescan_replaced', end_marker=bool(scan.get('end_marker')),
+                    gap_detected=True, wall_ms=int(scan.get('wall_ms') or 0),
+                    stop_reason='中断后重扫定位替代；旧快照保留', now=self.now_fn())
+            scan_id = store.create_list_scan(
+                campaign_id, run_id, shop['id'], resumed_from_scan_id=old_scan_id,
+                rescan=bool(scan), now=self.now_fn())
+            ctx['scan_id'] = scan_id
+            scan = store.get_list_scan(scan_id)
+            store.record_run_event(run_id, 'list_scan_start', unit_key=f'scan:{scan_id}',
+                                   outcome='rescan' if old_scan_id else 'fresh',
+                                   reason_code='rescan_after_interrupt' if old_scan_id else '',
+                                   now=self.now_fn())
+        scan_id = int(ctx['scan_id'])
+        scan = store.get_list_scan(scan_id)
+        scan_started = self.clock()
+        screen_no = int(scan['screens'] or 0)
+        current_screen_persisted = resumed_in_place
+        end_marker = False
+
+        # 3) 列表逐屏循环
+        while True:
+            if not current_screen_persisted:
+                with timing.phase('ocr_list', 'list screen OCR'):
+                    res = gate.capture_ocr()
+                _check_ocr_blocked(res)
+                info = check_safe_info(gate.act_info())
+                if info.get('short') == 'TTDetailActivity':
+                    raise RuntimeError('列表扫描时意外处于详情页')
+                # 先写原始 OCR 证据并提交，再解析
+                with timing.phase('db_commit', 'list screen raw evidence'):
+                    raw_lines = [{'text': ln.text, 'compact': util.compact(ln.text),
+                                  'x': ln.x, 'y': ln.y, 'w': ln.w, 'h': ln.h}
+                                 for ln in res.lines]
+                    screen_ev = self.evidence.record_json(
+                        'list_ocr_screen',
+                        {'screen_text_lines': raw_lines[:400], 'width': getattr(res, 'width', 0),
+                         'height': getattr(res, 'height', 0),
+                         'note': '列表双列自绘卡 OCR 原文；标题可能被页面截断，仅作发现线索'},
+                        source='list_ocr', campaign_id=campaign_id, run_id=run_id,
+                        shop_id=shop['id'], note='列表屏 OCR 原始证据')
+                screen_no += 1
+                with timing.phase('ocr_extract', 'extract list cards'):
+                    cards_parsed, unrecognized = parsing.extract_list_cards(res.lines, shop)
+                    end_marker = parsing.list_end_marker(res.lines)
+                with timing.phase('db_commit', 'persist list screen'):
+                    rec = store.record_list_screen(
+                        scan_id, screen_no=screen_no,
+                        signature=parsing.list_signature(res.lines), cards=cards_parsed,
+                        end_marker=end_marker, evidence_id=screen_ev,
+                        unrecognized=unrecognized, now=self.now_fn())
+                timing.counter('list_screen_persisted')
+                if rec['repeat_cards']:
+                    timing.counter('repeat_card_skipped', rec['repeat_cards'])
+                anchor = {'screen_no': screen_no, 'screen_sig': parsing.list_signature(res.lines),
+                          'end_marker': end_marker}
+                store.update_scan_anchor(scan_id, anchor=anchor)
+                store.heartbeat_run(run_id, now=self.now_fn(), steps_delta=1,
+                                    last_unit_key=f'list_screen:{screen_no}')
+                current_screen_persisted = True
+            else:
+                end_marker = parsing.list_end_marker(res.lines)
+                anchor = json.loads((store.get_list_scan(scan_id) or {}).get('anchor_json') or '{}')
+
+            # 当前屏待处理卡（恢复场景也从未完成卡继续）
+            screen_rows = [dict(r) for r in store.db.execute(
+                'SELECT * FROM list_cards WHERE scan_id=? AND screen_no=? ORDER BY id',
+                (scan_id, screen_no))]
+            pending_cards = [c for c in screen_rows if c['status'] == 'pending']
+            for card in pending_cards:
+                if check_limits():
+                    store.update_scan_anchor(scan_id, anchor=anchor)
+                    return {'status': 'completed_slice', 'stop_code': 'slice_limit',
+                            'stop_detail': '达到切片商品数/时限上限，保留列表断点',
+                            'scan_id': scan_id, 'scan_status': 'in_progress'}
+                outcome = self._process_card(ctx, card, shop, mode, timing, scan_id)
+                # 切片计数只统计实际处理的商品；已完成/已定身份/其他品牌的跳过卡不消耗切片额度
+                skip_statuses = ('skipped_completed', 'skipped_identity_resolved', 'other_brand')
+                if outcome.get('status') not in skip_statuses:
+                    ctx['products_processed'] += 1
+                else:
+                    timing.counter('slice_skipped_not_counted')
+                if outcome.get('paused'):
+                    # 连续两次详情打开失败：暂停等 Owner
+                    store.update_scan_anchor(scan_id, anchor=anchor)
+                    store.finish_list_scan(
+                        scan_id, 'paused_owner', end_marker=end_marker, gap_detected=True,
+                        wall_ms=int(round((self.clock() - scan_started) * 1000)),
+                        stop_reason=outcome.get('reason', '连续详情打开失败暂停'), anchor=anchor,
+                        now=self.now_fn())
+                    return {'status': 'paused_owner', 'stop_code': 'detail_open_failed_twice',
+                            'stop_detail': outcome.get('reason', '连续两次详情打开失败'),
+                            'scan_id': scan_id, 'scan_status': 'paused_owner'}
+                store.heartbeat_run(run_id, now=self.now_fn(), steps_delta=1,
+                                    last_unit_key=f"product:{outcome.get('product_id') or card['card_key']}")
+            # 处理完当前屏卡片
+            if check_limits():
+                store.update_scan_anchor(scan_id, anchor=anchor)
+                return {'status': 'completed_slice', 'stop_code': 'slice_limit',
+                        'stop_detail': '达到切片商品数/时限上限，保留列表断点',
+                        'scan_id': scan_id, 'scan_status': 'in_progress'}
+            if end_marker:
+                all_cards = store.get_list_cards(scan_id)
+                unfinished = [c for c in all_cards if c['status'] == 'pending']
+                failed = [c for c in all_cards if c['status'] in ('failed_detail',)]
+                # 无未处理卡 + 可靠末页 → complete；否则 partial（不宣称全店完成）
+                scan_status = 'complete' if (not unfinished and not failed) else 'partial'
+                wall_ms = max(0, int((self.clock() - scan_started) * 1000))
+                store.finish_list_scan(
+                    scan_id, scan_status, end_marker=True, gap_detected=bool(unfinished or failed),
+                    wall_ms=wall_ms, stop_reason='' if scan_status == 'complete' else '存在未处理/失败卡片',
+                    anchor=anchor, now=self.now_fn())
+                timing.counter('list_scan_' + scan_status)
+                ctx['l1_complete'] = scan_status == 'complete'
+                ctx['l1_status'] = scan_status
+                store.record_run_event(run_id, 'list_scan_finish', unit_key=f'scan:{scan_id}',
+                                       outcome=scan_status, reason_code='end_marker',
+                                       now=self.now_fn())
+                return {'status': 'completed_slice', 'stop_code': 'list_completed' if scan_status == 'complete' else 'list_partial',
+                        'stop_detail': '到达可靠末页' if scan_status == 'complete' else '到达末页但存在未完成/失败卡，L1 仅部分',
+                        'scan_id': scan_id, 'scan_status': scan_status,
+                        'l1_complete': ctx['l1_complete'], 'l1_status': scan_status}
+            # 滑动推进：最多两次，无新卡且无末页即暂停
+            advanced_res = None
+            before_res = res
+            for attempt in range(2):
+                with timing.phase('navigation', 'list swipe'):
+                    gate.swipe(540, 1900, 540, 800, 420)
+                timing.counter('list_swipe')
+                self.sleep(0.05)
+                with timing.phase('ocr_list', 'swipe check OCR'):
+                    cand = gate.capture_ocr()
+                _check_ocr_blocked(cand)
+                timing.counter('list_ocr_after_swipe')
+                check_safe_info(gate.act_info())
+                if parsing.list_advanced(before_res.lines, cand.lines, shop):
+                    advanced_res = cand
+                    break
+                timing.counter('empty_scroll')
+                store.record_run_event(run_id, 'list_no_progress', unit_key=f'scan:{scan_id}',
+                                       outcome='no_advance', reason_code='empty_scroll',
+                                       detail=f'attempt={attempt + 1}', now=self.now_fn())
+            if advanced_res is None:
+                timing.counter('no_progress_pause')
+                store.update_scan_anchor(scan_id, anchor=anchor)
+                store.finish_list_scan(
+                    scan_id, 'paused_no_progress', end_marker=False, gap_detected=True,
+                    wall_ms=int(round((self.clock() - scan_started) * 1000)),
+                    stop_reason='列表连续两次无有效进展且未见可靠末页标记，暂停（不认定完成/不推断下架）',
+                    anchor=anchor, now=self.now_fn())
+                return {'status': 'paused_owner', 'stop_code': 'list_no_progress',
+                        'stop_detail': '列表连续两次无有效进展且无末页标记',
+                        'scan_id': scan_id, 'scan_status': 'paused_no_progress',
+                        'l1_complete': False}
+            res = advanced_res
+            current_screen_persisted = False
+
+    # ------------------------------------------------------------------ 店铺/列表
+    @staticmethod
+    def _shop_context_matches(info: dict, res, shop: dict) -> bool:
+        if util.norm_label(shop.get('name', '')) in util.norm_label(_ocr_joined(res)):
+            return True
+        ids = parsing.parse_shop_intent(info.get('intent', ''))
+        if shop.get('shop_id') and ids.get('shop_id') and str(shop['shop_id']) == str(ids['shop_id']):
+            return True
+        if shop.get('seller_id') and ids.get('seller_id') and str(shop['seller_id']) == str(ids['seller_id']):
+            return True
+        return False
+
+    def _verify_shop(self, ctx: dict, shop: dict, timing, campaign_id: int, run_id: int) -> dict:
+        gate = self.gate
+        info: dict = {}
+        name_ok = False
+        joined = ''
+        for i in range(8):
+            info = gate.act_info()
+            short = info.get('short', '')
+            ctx.setdefault('last_context', {})['activity_short'] = short
+            if is_verify_activity(short):
+                raise AccessBlocked('安全验证页面：' + short)
+            with timing.phase('ocr_list', 'shop page OCR'):
+                res = gate.capture_ocr()
+            _check_ocr_blocked(res)
+            joined = _ocr_joined(res)
+            name_ok = util.norm_label(shop['name']) in util.norm_label(joined)
+            if short == 'ShopActivity' and name_ok:
+                break
+            if short == 'ShopActivity' and i >= 3 and not name_ok:
+                with timing.phase('xml_dump', 'shop page ui'):
+                    ui = gate.dump_ui()
+                if ui:
+                    words = ' '.join(ui.words())
+                    name_ok = util.norm_label(shop['name']) in util.norm_label(words)
+                    if name_ok:
+                        break
+            self.sleep(0.4 if short == 'ShopActivity' else 0.15)
+        if info.get('short') != 'ShopActivity' or not name_ok:
+            raise ShopIdentityError(
+                f"店铺页身份未确认：期望店名={shop['name']}，当前页面={info.get('short') or '未知'}")
+        ids = parsing.parse_shop_intent(info.get('intent', ''))
+        page_shop_id = ids.get('shop_id', '')
+        page_seller_id = ids.get('seller_id', '')
+        if shop.get('shop_id') and page_shop_id and str(shop['shop_id']) != page_shop_id:
+            raise ShopIdentityError(f"店铺ID与配置不一致：配置={shop['shop_id']} 页面={page_shop_id}")
+        if shop.get('seller_id') and page_seller_id and str(shop['seller_id']) != page_seller_id:
+            raise ShopIdentityError(f"卖家ID与配置不一致：配置={shop['seller_id']} 页面={page_seller_id}")
+        final_shop_id = shop.get('shop_id') or page_shop_id
+        final_seller_id = shop.get('seller_id') or page_seller_id
+        if name_ok and (final_shop_id or final_seller_id):
+            status, verified, level = 'verified', True, 'name_and_intent_id'
+        elif name_ok:
+            status, verified, level = 'name_only', False, 'name_only'
+        else:
+            raise ShopIdentityError('店铺名称未匹配配置，拒绝继续')
+        payload = {
+            'slot': shop['slot'], 'configured_name': shop['name'], 'configured_shop_id': shop.get('shop_id', ''),
+            'configured_seller_id': shop.get('seller_id', ''), 'page_shop_id': page_shop_id,
+            'page_seller_id': page_seller_id, 'name_matched': name_ok,
+            'activity_short': info.get('short', ''), 'verify_status': status,
+            'verify_level': level,
+            'note': '店铺页 OCR/UI 店名与 Intent shopId/sellerId 白名单核对；未出现“官方/授权已证实”外推',
+        }
+        with timing.phase('db_commit', 'shop verification evidence'):
+            ev_id = self.evidence.record_json(
+                'shop_identity', payload, source='shop_page_ocr_and_intent',
+                campaign_id=campaign_id, run_id=run_id, shop_id=shop['id'],
+                note='店铺身份确认证据')
+            self.store.update_shop_verification(
+                shop['id'], shop_id=final_shop_id, seller_id=final_seller_id, status=status,
+                verified=verified, verify_level=level, evidence=payload, evidence_id=ev_id)
+        timing.counter('shop_verified' if verified else 'shop_name_only')
+        updated = self.store.get_shop(shop['slot'])
+        return updated or shop
+
+    def _enter_all_items(self, ctx: dict, shop: dict, timing) -> Any:
+        gate = self.gate
+        for attempt in range(6):
+            info = gate.act_info()
+            short = info.get('short', '')
+            if is_verify_activity(short):
+                raise AccessBlocked('安全验证页面：' + short)
+            with timing.phase('ocr_list', 'gate list OCR'):
+                res = gate.capture_ocr()
+            _check_ocr_blocked(res)
+            if parsing.is_list_ocr(res.lines):
+                return res
+            target = None
+            for ln in res.lines:
+                c = util.compact(ln.text)
+                if c in ('全部宝贝', '宝贝') and 100 <= ln.cy <= 2300:
+                    target = ln.center()
+                    break
+            if target is None:
+                with timing.phase('xml_dump', 'gate list UI'):
+                    ui = gate.dump_ui()
+                if ui:
+                    for n in ui.taobao:
+                        if not getattr(n, 'bounds', None):
+                            continue
+                        if any(util.compact(x) in ('全部宝贝', '宝贝') for x in
+                               (getattr(n, 'text', ''), getattr(n, 'desc', ''))):
+                            target = n.center()
+                            if target:
+                                break
+            if target is None:
+                self.sleep(0.05)
+                continue
+            with timing.phase('navigation', 'tap all items'):
+                gate.tap(target[0], target[1])
+            timing.counter('tap_all_items')
+            self.sleep(0.55)
+        raise RuntimeError('未找到店铺“全部宝贝”入口/列表未出现')
+
+    # ------------------------------------------------------------------ 定向商品（直连详情，不依赖动态列表切片）
+    def _run_direct_impl(self, ctx: dict, items: list[str], *, max_products: int,
+                         max_seconds: float, mode: str, timing: TimingRecorder) -> dict[str, Any]:
+        store = self.store
+        run_id = ctx['run_id']
+        shop = ctx['shop']
+        deadline = self.clock() + float(max_seconds)
+        for item_id in items:
+            if ctx['products_processed'] >= int(max_products):
+                return {'status': 'completed_slice', 'stop_code': 'slice_limit',
+                        'stop_detail': '达到定向商品数量上限', 'scan_id': None}
+            if self.clock() >= deadline:
+                return {'status': 'completed_slice', 'stop_code': 'time_limit',
+                        'stop_detail': '切片时限到达，定向商品未全部处理完', 'scan_id': None}
+            url = f'https://item.taobao.com/item.htm?id={item_id}'
+            outcome = self._process_card(ctx, None, shop, mode, timing, 0,
+                                         direct_url=url, direct_key=item_id)
+            skip_statuses = ('skipped_completed', 'skipped_identity_resolved', 'other_brand')
+            if outcome.get('status') not in skip_statuses:
+                ctx['products_processed'] += 1
+            if outcome.get('paused'):
+                return {'status': 'paused_owner', 'stop_code': 'detail_open_failed_twice',
+                        'stop_detail': outcome.get('reason', '连续两次详情打开失败'),
+                        'scan_id': None}
+            store.heartbeat_run(run_id, now=self.now_fn(), steps_delta=1,
+                                last_unit_key=f"product:direct:{item_id}")
+        return {'status': 'completed_slice', 'stop_code': 'direct_items_done',
+                'stop_detail': f'定向商品处理完成（{len(items)} 件）', 'scan_id': None}
+
+    def _verify_direct_shop_context(self, ui, shop: dict, timing: TimingRecorder) -> dict | None:
+        """定向详情页：点底部“店铺”按钮进入该商品所属店铺页，核对店铺归属（Intent ID 或店铺页 OCR 配置店铺名）后返回详情。"""
+        gate = self.gate
+        target = None
+        for n in getattr(ui, 'taobao', []):
+            if not getattr(n, 'bounds', None):
+                continue
+            desc = getattr(n, 'desc', '') or ''
+            text = getattr(n, 'text', '') or ''
+            label = desc + '|' + text
+            if '店铺' in label and n.bounds[1] >= 2150 and (not desc or desc.startswith('店铺,') or text == '店铺'):
+                target = n
+                if desc.startswith('店铺,'):
+                    break
+        if target is None:
+            return None
+        x1, y1, x2, y2 = target.bounds
+        with timing.phase('navigation', 'direct shop entry tap'):
+            gate.tap((x1 + x2) // 2, (y1 + y2) // 2)
+        timing.counter('direct_shop_entry')
+        self.sleep(0.6)
+        info = self._wait_short_activity(('ShopActivity',), tries=10)
+        short = info.get('short', '')
+        if is_verify_activity(short):
+            raise AccessBlocked('安全验证页面：' + short)
+        ids = parsing.parse_shop_intent(info.get('intent', ''))
+        seller_ok = bool(shop.get('seller_id') and ids.get('seller_id')
+                         and str(ids['seller_id']) == str(shop['seller_id']))
+        shop_ok = bool(shop.get('shop_id') and ids.get('shop_id')
+                       and str(ids['shop_id']) == str(shop['shop_id']))
+        name_seen = False
+        if short == 'ShopActivity':
+            try:
+                with timing.phase('ocr_list', 'direct shop page OCR'):
+                    sres = gate.capture_ocr()
+                _check_ocr_blocked(sres)
+                target_norm = util.norm_label(shop.get('name', ''))
+                name_seen = bool(target_norm and target_norm in util.norm_label(_ocr_joined(sres)))
+            except AccessBlocked:
+                raise
+            except Exception:
+                name_seen = False
+        shop_verified = bool(seller_ok or (shop_ok and name_seen) or (short == 'ShopActivity' and name_seen))
+        evidence = {
+            'entry': 'detail_bottom_shop_button', 'activity_short': short,
+            'shop_id': ids.get('shop_id', ''), 'seller_id': ids.get('seller_id', ''),
+            'seller_match': seller_ok, 'shop_match': shop_ok, 'shop_name_seen': name_seen,
+            'shop_verified': shop_verified,
+            'verification_method': ('intent_ids' if (seller_ok or shop_ok)
+                                    else ('detail_shop_button_shop_name_ocr' if shop_verified else 'unverified')),
+            'note': '定向商品详情页点击“店铺”进入该商品所属店铺页：优先核对 Intent 的 shopId/sellerId；'
+                    '本页 Intent 仅含 extras 时以店铺页 OCR/UI 中匹配配置店铺名（龙牙官方旗舰店）作为店铺归属证据',
+        }
+        info2: dict = {}
+        try:
+            with timing.phase('navigation', 'direct shop back to detail'):
+                gate.back()
+            timing.counter('back')
+            self.sleep(0.5)
+            info2 = self._wait_short_activity(('TTDetailActivity',), tries=10)
+        except AccessBlocked:
+            raise
+        except Exception:
+            info2 = {}
+        ui2 = None
+        if info2.get('short') == 'TTDetailActivity':
+            try:
+                ui2 = gate.dump_ui()
+            except AccessBlocked:
+                raise
+            except Exception:
+                ui2 = None
+        evidence['back_activity'] = info2.get('short', '')
+        return {'ui': ui2, 'seller_id': ids.get('seller_id', '') if seller_ok else '',
+                'shop_verified': shop_verified, 'evidence': evidence}
+
+    # ------------------------------------------------------------------ 单卡处理
+    def _process_card(self, ctx: dict, card: dict | None, shop: dict, mode: str,
+                      timing: TimingRecorder, scan_id: int, *,
+                      direct_url: str = '', direct_key: str = '') -> dict[str, Any]:
+        store = self.store
+        gate = self.gate
+        campaign_id = ctx['campaign_id']
+        run_id = ctx['run_id']
+        direct = bool(direct_url)
+        card_id = int(card['id']) if card else 0
+        unit_key = f"product:direct:{direct_key}" if direct else f"product:{card['card_key']}"
+        timing.unit_key = unit_key
+        # 明确其他品牌：仅保留发现记录，不进详情（仅列表卡路径）
+        if not direct and card.get('brand_hint') == 'other':
+            store.update_card_resolution(card_id, 'other_brand', note=card.get('brand_evidence', ''),
+                                         now=self.now_fn())
+            timing.counter('other_brand_skipped')
+            store.record_run_event(run_id, 'card_skip', unit_key=unit_key, outcome='other_brand',
+                                   reason_code='list_brand_evidence',
+                                   detail=card.get('brand_evidence', ''), now=self.now_fn())
+            return {'status': 'other_brand', 'product_id': None, 'paused': False}
+        # 已完成商品识别（仅按已核实商品台账/card_key 唯一映射，不按标题合并；仅列表卡路径）
+        if not direct:
+            prior = store.db.execute(
+                '''SELECT DISTINCT lc.product_id, p.identity_status, p.l2_status
+                   FROM list_cards lc JOIN list_scans ls ON ls.id=lc.scan_id
+                   JOIN products p ON p.id=lc.product_id
+                   WHERE ls.shop_id=? AND lc.card_key=? AND lc.product_id IS NOT NULL''',
+                (shop['id'], card['card_key'])).fetchall()
+            prior_products = [dict(r) for r in prior]
+            if len(prior_products) == 1:
+                p = prior_products[0]
+                done = (p['l2_status'] in ('complete', 'limited_complete')
+                        or p['identity_status'] in ('other_brand', 'pending', 'conflict'))
+                if done:
+                    status = 'skipped_completed' if p['l2_status'] in ('complete', 'limited_complete') else 'skipped_identity_resolved'
+                    store.update_card_resolution(card_id, status, product_id=int(p['product_id']),
+                                                 note='台账已完成/身份已定，重扫不再进详情', now=self.now_fn())
+                    timing.counter('revisit_skipped')
+                    store.record_run_event(run_id, 'card_skip', unit_key=unit_key,
+                                           outcome='revisit_skipped', reason_code='ledger_completed',
+                                           detail=f"product_id={p['product_id']}", now=self.now_fn())
+                    return {'status': status, 'product_id': int(p['product_id']), 'paused': False}
+        # 打开详情：有限重试（单卡最多2次）
+        ui = None
+        intent: dict = {}
+        t0 = self.clock()
+        for attempt in range(2):
+            info = gate.act_info()
+            short = info.get('short', '')
+            if is_verify_activity(short):
+                raise AccessBlocked('安全验证页面：' + short)
+            if direct:
+                with timing.phase('navigation', 'open direct item'):
+                    gate.start_url(direct_url)
+                timing.counter('detail_open_attempt')
+            else:
+                with timing.phase('navigation', 'tap list card'):
+                    gate.tap(int(card.get('tap_x') or 0), int(card.get('tap_y') or 0))
+                timing.counter('detail_open_attempt')
+            self.sleep(0.35)
+            info = self._wait_short_activity(('TTDetailActivity',), tries=8)
+            ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
+            if is_verify_activity(info.get('short', '')):
+                raise AccessBlocked('安全验证页面：' + info.get('short', ''))
+            if info.get('short') != 'TTDetailActivity':
+                store.record_run_event(run_id, 'detail_open_attempt', unit_key=unit_key,
+                                       outcome='failed', reason_code='not_detail_activity',
+                                       detail=f"attempt={attempt + 1} activity={info.get('short', '')}",
+                                       now=self.now_fn())
+                continue
+            with timing.phase('xml_dump', 'detail xml dump'):
+                if hasattr(gate.device, 'wait_detail_ui'):
+                    ui = gate.wait_detail_ui(22.0)
+                else:
+                    ui = gate.dump_ui()
+            if ui is None:
+                store.record_run_event(run_id, 'detail_open_attempt', unit_key=unit_key,
+                                       outcome='failed', reason_code='dump_ui_none',
+                                       detail=f'attempt={attempt + 1}', now=self.now_fn())
+                # 回到列表后再重试，避免在详情页上盲点列表坐标
+                try:
+                    cur_short = gate.act_info().get('short', '')
+                    if cur_short != 'ShopActivity':
+                        with timing.phase('navigation', 'recover back to list'):
+                            gate.back()
+                        self.sleep(0.5)
+                        self._wait_short_activity(('ShopActivity',), tries=8)
+                except AccessBlocked:
+                    raise
+                except Exception:
+                    pass
+                continue
+            words = ' '.join(ui.words())
+            if BLOCK_RE.search(words):
+                m = BLOCK_RE.search(words)
+                raise AccessBlocked(m.group(0) if m else '验证页面关键字')
+            intent = parsing.parse_detail_intent(info.get('intent', ''))
+            timing.counter('detail_enter')
+            ctx['consecutive_detail_failures'] = 0
+            break
+        if ui is None:
+            ctx['consecutive_detail_failures'] = int(ctx.get('consecutive_detail_failures', 0)) + 1
+            if not direct:
+                store.update_card_resolution(card_id, 'failed_detail',
+                                             note='详情打开/读取连续失败（已有限重试）', now=self.now_fn())
+            timing.counter('detail_open_failed')
+            # 尝试回到列表上下文
+            try:
+                if gate.act_info().get('short') != 'ShopActivity':
+                    with timing.phase('navigation', 'recover back to list'):
+                        gate.back()
+            except AccessBlocked:
+                raise
+            except Exception:
+                pass
+            if int(ctx.get('consecutive_detail_failures', 0)) >= 2:
+                store.record_run_event(run_id, 'detail_pause', unit_key=unit_key,
+                                       outcome='paused_owner', reason_code='detail_open_failed_twice',
+                                       detail='连续两张卡详情打开失败，暂停等 Owner',
+                                       now=self.now_fn())
+                return {'status': 'failed_detail', 'product_id': None, 'paused': True,
+                        'reason': '连续两次详情打开失败，暂停等待 Owner'}
+            return {'status': 'failed_detail', 'product_id': None, 'paused': False}
+        # 原始详情证据先于解析落库
+        direct_identity = None
+        direct_shop_verified = False
+        if direct and (not intent.get('seller_id') or not intent.get('title')):
+            # 直连 Intent 缺少 list 卡片附带的 title/pic_path：从详情页底部“店铺”按钮进入该商品所属店铺页，
+            # 以店铺 Intent 的 shopId/sellerId 或店铺页配置店铺名核对后再返回详情（不伪造 Intent 参数）。
+            verified = self._verify_direct_shop_context(ui, shop, timing)
+            if verified:
+                direct_identity = verified.get('evidence')
+                direct_shop_verified = bool(verified.get('shop_verified'))
+                if verified.get('ui') is not None:
+                    ui = verified['ui']
+                store.record_run_event(
+                    run_id, 'direct_identity', unit_key=unit_key,
+                    outcome='verified' if direct_shop_verified else 'pending',
+                    reason_code='detail_shop_entry', detail=json.dumps(verified.get('evidence') or {}, ensure_ascii=False)[:300],
+                    now=self.now_fn())
+        ev_payload = parsing.collect_detail_evidence(ui, intent, card, shop)
+        if direct_identity:
+            ev_payload['direct_identity_verification'] = direct_identity
+        with timing.phase('db_commit', 'detail raw evidence'):
+            detail_ev = self.evidence.record_json(
+                'detail_xml_whitelist', ev_payload, source='detail_ui_intent',
+                campaign_id=campaign_id, run_id=run_id, shop_id=shop['id'],
+                note='详情页白名单原文与 Intent 参数（解析前保存）')
+        with timing.phase('ocr_extract', 'parse detail'):
+            detail = parsing.parse_detail(ui, intent, card, shop, direct=direct,
+                                          direct_shop_verified=direct_shop_verified)
+        # 商品身份/记录
+        item_id = detail['item_id'] or None
+        temp_key = '' if item_id else (f"unidentified:direct:{direct_key}" if direct
+                                       else f"unidentified:{scan_id}:{card_id}")
+        product_id = store.upsert_product(
+            shop['id'], item_id=item_id, temp_key=temp_key,
+            identity_status=detail['identity_status'], brand_state=detail['brand_state'],
+            seller_id=detail['seller_id'], title_display=detail['title_full'],
+            title_source=detail['title_source'], title_quality=detail['title_quality'],
+            notes='；'.join(detail['identity_reasons'])[:500], now=self.now_fn())
+        # 标题区域截图（必要小图）
+        title_shot = None
+        bounds = detail.get('title_bounds')
+        if bounds:
+            try:
+                with timing.phase('page_wait', 'title region screenshot'):
+                    png = gate.capture_region_png('title', bounds)
+                if png:
+                    with timing.phase('db_commit', 'title screenshot evidence'):
+                        title_shot = self.evidence.record_region_screenshot(
+                            'screenshot_title', png,
+                            region={'x1': bounds[0], 'y1': bounds[1], 'x2': bounds[2], 'y2': bounds[3],
+                                    'kind': 'title'},
+                            source='detail_title_region', campaign_id=campaign_id, run_id=run_id,
+                            shop_id=shop['id'], product_id=product_id,
+                            note='完整商品标题区域截图')
+                    timing.counter('screenshot_title')
+            except AccessBlocked:
+                raise
+            except Exception:
+                title_shot = None
+        # 详情页有限滚动补采（仅真机设备提供该方法；离线 FakeDevice 保持原流程）
+        scroll_extras_ev = None
+        if hasattr(gate.device, 'collect_detail_extras'):
+            try:
+                with timing.phase('page_wait', 'detail extras scroll'):
+                    extras = gate.collect_detail_extras() or {}
+                if extras.get('review_entry_raw') and not detail.get('review_entry_raw'):
+                    detail['review_entry_raw'] = str(extras['review_entry_raw'])[:80]
+                for attr in extras.get('attributes') or []:
+                    if attr and attr not in detail['attributes']:
+                        detail['attributes'].append(attr)
+                if extras.get('review_entry_raw') or extras.get('attributes') or extras.get('selling_point_lines'):
+                    with timing.phase('db_commit', 'detail extras evidence'):
+                        scroll_extras_ev = self.evidence.record_json(
+                            'detail_scroll_extras', {
+                                'review_entry_raw': extras.get('review_entry_raw', ''),
+                                'review_detail_raw': extras.get('review_detail_raw', ''),
+                                'attributes': extras.get('attributes', []),
+                                'selling_point_lines': extras.get('selling_point_lines', []),
+                                'screens': extras.get('screens', 0),
+                                'ocr_line_count': extras.get('ocr_line_count', 0),
+                                'ui_word_count': extras.get('ui_word_count', 0),
+                                'note': '详情页向下有限滚动(最多2屏)后的评价数量/结构化参数/详情图文卖点OCR原文；已回滚到顶部后再开SKU面板',
+                            },
+                            source='detail_scroll_ocr_ui', campaign_id=campaign_id,
+                            run_id=run_id, shop_id=shop['id'], product_id=product_id,
+                            note='详情页有限滚动补采原始证据')
+                        timing.counter('detail_scroll_extras')
+            except AccessBlocked:
+                raise
+            except Exception:
+                scroll_extras_ev = None
+        # 已存在同轮 L1 且身份未变 → L2 恢复不重复写 L1
+        existing_l1 = [o for o in store.get_product_observations(product_id)
+                       if int(o['campaign_id']) == int(campaign_id)]
+        same_identity = bool(existing_l1) and (
+            existing_l1[-1]['identity_status'] == detail['identity_status'])
+        l2_only_resume = bool(existing_l1) and same_identity
+        l1_obs_id = None
+        if not l2_only_resume:
+            fields_requested = [
+                'title_full', 'title_source', 'title_raw_intent', 'title_nodes_raw',
+                'prices', 'display_price_cents', 'display_price_label', 'sales_raw',
+                'review_entry_raw', 'discounts', 'attributes', 'sku_hint', 'image_ref']
+            fields_unknown = [k for k, v in {
+                'sales_raw': detail['sales_raw'], 'review_entry_raw': detail['review_entry_raw'],
+                'attributes': detail['attributes'], 'discounts': detail['discounts'],
+            }.items() if not v]
+            fields = {
+                'title_full': detail['title_full'],
+                'title_source': detail['title_source'],
+                'title_raw_intent': detail['title_intent_raw'],
+                'title_nodes_raw': ev_payload.get('title_nodes_raw', []),
+                'prices': detail['prices'],
+                'display_price_cents': detail['display_price_cents'],
+                'display_price_label': detail['display_price_label'],
+                'sales_raw': detail['sales_raw'],
+                'review_entry_raw': detail['review_entry_raw'],
+                'discounts': detail['discounts'],
+                'attributes': detail['attributes'],
+                'sku_hint': detail['sku_hint'],
+                'image_ref': detail['image_ref'],
+            }
+            unit_ms = int(round((self.clock() - t0) * 1000))
+            with timing.phase('db_commit', 'persist L1 observation'):
+                l1_obs_id = store.record_product_observation(
+                    product_id=product_id, campaign_id=campaign_id, run_id=run_id,
+                    identity_status=detail['identity_status'], brand_state=detail['brand_state'],
+                    fields=fields, evidence_id=detail_ev,
+                    observation_kind='l1_initial' if not existing_l1 else 'l1_identity_update',
+                    fields_requested=fields_requested, fields_unknown=fields_unknown,
+                    source_level='detail_ui_intent_whitelist', unit_wall_ms=unit_ms,
+                    notes='；'.join(detail['identity_reasons'])[:400], observed_at=self.now_fn())
+            timing.counter('l1_observations')
+            ctx.setdefault('items_processed', []).append({
+                'card_id': card_id, 'direct': direct, 'product_id': product_id, 'item_id': detail['item_id'],
+                'title': detail['title_full'], 'identity_status': detail['identity_status'],
+                'l1_observation_id': l1_obs_id, 'title_screenshot_evidence_id': title_shot,
+                'display_price_cents': detail['display_price_cents'],
+                'display_price_label': detail['display_price_label'],
+            })
+        else:
+            timing.counter('l1_resume_skipped')
+        identity = detail['identity_status']
+        l2_summary = None
+        card_status = 'l1_only'
+        if identity == 'verified' and mode == 'l1_l2':
+            cov = store.get_sku_coverage(campaign_id, product_id)
+            if cov and cov.get('l2_status') in ('complete', 'limited_complete'):
+                timing.counter('l2_already_complete_skipped')
+                card_status = 'completed'
+            else:
+                if l2_only_resume:
+                    timing.counter('l2_resume_only')
+                adapter = gate.open_sku_adapter(
+                    ui, shop, detail['item_id'], allow_cart_fallback=self.allow_cart_fallback)
+                engine = sku.SamplingEngine(
+                    store, self.evidence, campaign_id=campaign_id, run_id=run_id,
+                    shop_id=shop['id'], product_id=product_id, adapter=adapter,
+                    timing=timing, clock=self.clock, now_fn=self.now_fn,
+                    unit_key=unit_key, resume=True,
+                    probe_oos=bool(getattr(adapter, 'supports_oos_probe', False)))
+                l2_summary = engine.run()
+                if l2_summary is not None:
+                    try:
+                        l2_summary['adapter_stats'] = {
+                            'read_count': int(getattr(adapter, '_read_count', 0) or 0),
+                            'select_count': int(getattr(adapter, '_select_count', 0) or 0),
+                            'entry_method': str(getattr(adapter, 'entry_method', '')),
+                            'inventory_meta': getattr(adapter, '_inv_meta', {}),
+                        }
+                    except Exception:
+                        pass
+                store.record_run_event(
+                    run_id, 'sku_session', unit_key=unit_key,
+                    outcome=l2_summary.get('completion_status', ''),
+                    reason_code=l2_summary.get('status', ''),
+                    detail=l2_summary.get('reason', '')[:300], now=self.now_fn())
+                l2_status = l2_summary.get('completion_status')
+                card_status = 'completed' if l2_status in ('complete', 'limited_complete') else 'l2_partial'
+        elif identity == 'verified':
+            card_status = 'l1_complete'
+        elif identity == 'other_brand':
+            card_status = 'other_brand'
+        elif identity == 'conflict':
+            card_status = 'conflict'
+        else:
+            card_status = 'pending_identity'
+        # 回到列表（定向商品不需要返回列表：退出当前详情即可；如被阻断在异常路径上，AccessBlocked 直接冒泡）
+        if direct:
+            try:
+                if gate.act_info().get('short') == 'TTDetailActivity':
+                    with timing.phase('navigation', 'direct leave detail'):
+                        gate.back()
+                    timing.counter('back')
+                    self.sleep(0.3)
+            except AccessBlocked:
+                raise
+            except Exception:
+                pass
+            res_back = None
+        else:
+            res_back = self._return_to_list(ctx, shop, timing)
+        unit_ms = int(round((self.clock() - t0) * 1000))
+        l2_row = None
+        if l2_summary and l2_summary.get('session_id'):
+            try:
+                l2_row = store.get_sku_session(int(l2_summary['session_id']))
+            except Exception:
+                l2_row = None
+        ctx.setdefault('product_timings', []).append({
+            'product_id': product_id, 'item_id': detail.get('item_id') or '',
+            'title': detail.get('title_full') or '', 'wall_ms': unit_ms,
+            'card_status': card_status,
+            'l2_completion': (l2_summary or {}).get('completion_status', ''),
+            'l2_wall_ms': None if l2_row is None else l2_row.get('wall_ms'),
+            'l2_session_id': (l2_summary or {}).get('session_id'),
+        })
+        if not direct:
+            store.update_card_resolution(card_id, card_status, product_id=product_id,
+                                         note=('l2=' + str(l2_summary.get('completion_status'))
+                                               if l2_summary else identity), now=self.now_fn())
+        if l2_only_resume:
+            timing.counter('l2_resumed_products')
+        timing.unit_key = f'run:{run_id}'
+        if l2_summary is not None:
+            ctx.setdefault('l2_summaries', []).append(l2_summary)
+        return {'status': card_status, 'product_id': product_id, 'paused': False,
+                'l2_summary': l2_summary}
+
+    def _return_to_list(self, ctx: dict, shop: dict, timing: TimingRecorder):
+        gate = self.gate
+        for attempt in range(3):
+            info = gate.act_info()
+            short = info.get('short', '')
+            ctx.setdefault('last_context', {})['activity_short'] = short
+            if is_verify_activity(short):
+                raise AccessBlocked('安全验证页面：' + short)
+            if short == 'ShopActivity':
+                with timing.phase('ocr_list', 'return list OCR'):
+                    res = gate.capture_ocr()
+                _check_ocr_blocked(res)
+                if parsing.is_list_ocr(res.lines) and self._shop_context_matches(info, res, shop):
+                    return res
+                # 可能回到店铺首页：再走一次“全部宝贝”
+                return self._enter_all_items(ctx, shop, timing)
+            with timing.phase('navigation', 'back to list'):
+                gate.back()
+            timing.counter('back')
+            self.sleep(0.45)
+            self._wait_short_activity(('ShopActivity', 'TTDetailActivity'), tries=6)
+        raise RuntimeError('无法确认返回店铺全部宝贝列表')
+
+
+def check_limits_wall_only(now: float, deadline: float) -> bool:
+    return now >= deadline

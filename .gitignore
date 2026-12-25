@@ -1,0 +1,47 @@
+# 运行数据与生成物（真实采集数据不进入公开仓库）
+artifacts/
+reports/
+data/
+samples.sqlite*
+*.sqlite
+*.sqlite3
+*.db
+*.csv
+*.xlsx
+*.zip
+*.log
+*.pid
+~$*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# 环境与密钥
+.env
+.env.*
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 本地业务/阶段文档（含真实店铺与采集数据，不进入公开仓库，本地保留）
+/DATA_SUMMARY.md
+/VALIDATION.md
+/M0.1-REVIEW.md
+/M0.2-A-RESULT.md
+/M0.2-B-PLAN.md
+/M0.2-B-RESULT.md
+/M0.2-B-TECHNICAL-SOLUTION.md
+/LOCAL_GOAL.md
+/Longya-Stage1-v2.md
+/DeepSeek-SKU-v2.md
