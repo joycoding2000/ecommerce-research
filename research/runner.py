@@ -44,7 +44,8 @@ def _check_ocr_blocked(res) -> None:
 class Runner:
     def __init__(self, store: Store, evidence, device, *, clock: Callable[[], float] = util.monotonic,
                  now_fn: Callable[[], str] = util.now_iso, sleep_fn: Callable[[float], None] = time.sleep,
-                 stale_after_seconds: float = 180.0, allow_cart_fallback: bool = False):
+                 stale_after_seconds: float = 180.0, allow_cart_fallback: bool = False,
+                 legacy_list_capture: bool = False):
         self.store = store
         self.evidence = evidence
         self.gate = device if isinstance(device, SafetyGate) else SafetyGate(device)
@@ -54,12 +55,15 @@ class Runner:
         self.stale_after_seconds = float(stale_after_seconds)
         # “加入购物车”仅作为 Owner 已确认的无写入兜底：默认关闭，需显式开启
         self.allow_cart_fallback = bool(allow_cart_fallback)
+        # L1 列表扫描对照/基线：True=旧式全屏 screencap -p OCR 路径；False=快速原始帧 gzip+裁剪路径
+        self.legacy_list_capture = bool(legacy_list_capture)
 
     # ------------------------------------------------------------------ 公共入口
     def run(self, campaign_id: int, slot: int, *, max_products: int = 20,
             max_seconds: float = 900.0, mode: str = 'l1_l2', resume: bool = True,
             stale_after_seconds: float | None = None,
-            direct_items: list[str] | None = None) -> dict[str, Any]:
+            direct_items: list[str] | None = None,
+            max_screens: int = 200) -> dict[str, Any]:
         campaign = self.store.get_campaign(campaign_id)
         if not campaign:
             raise ValueError(f'campaign 不存在：{campaign_id}')
@@ -100,7 +104,11 @@ class Runner:
         }
         try:
             self.gate.preflight_check()
-            if direct_items:
+            if mode == 'l1_list':
+                result = self._run_list_impl(
+                    ctx, max_screens=max_screens, max_seconds=max_seconds,
+                    resume=resume, timing=timing)
+            elif direct_items:
                 result = self._run_direct_impl(
                     ctx, direct_items, max_products=max_products, max_seconds=max_seconds,
                     mode=mode, timing=timing)
@@ -547,6 +555,280 @@ class Runner:
             timing.counter('tap_all_items')
             self.sleep(0.55)
         raise RuntimeError('未找到店铺“全部宝贝”入口/列表未出现')
+
+    # ------------------------------------------------------------------ L1 列表层全店扫描（不进详情）
+    def _list_capture(self, timing: TimingRecorder):
+        """按配置路径截屏+OCR：legacy=既有全屏 screencap -p OCR；fast=原始帧 gzip+裁剪列表带。"""
+        if self.legacy_list_capture:
+            with timing.phase('ocr_list', 'list screen OCR'):
+                return self.gate.capture_ocr()
+        with timing.phase('ocr_list', 'list screen OCR (gzip raw + crop)'):
+            return self.gate.capture_ocr_fast()
+
+    def _list_check_info(self, ctx: dict) -> dict:
+        info = self.gate.act_info()
+        ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
+        if is_verify_activity(info.get('short', '')):
+            raise AccessBlocked('安全验证页面：' + info.get('short', ''))
+        return info
+
+    def _persist_list_screen(self, *, campaign_id: int, run_id: int, shop_id: int, scan_id: int,
+                             screen_no: int, res, cards: list[dict], unrecognized: int,
+                             end_marker: bool, signature: str, raw_lines: list[dict],
+                             timing: TimingRecorder) -> dict:
+        """先写白名单 OCR 原始证据，再单事务写屏幕/卡片/锚点/心跳。"""
+        with timing.phase('db_commit', 'list screen raw evidence'):
+            screen_ev = self.evidence.record_json(
+                'list_ocr_screen',
+                {'screen_text_lines': raw_lines[:400], 'width': getattr(res, 'width', 0),
+                 'height': getattr(res, 'height', 0),
+                 'note': '列表双列自绘卡 OCR 原文（快速路径仅列表内容带）；标题可能被页面截断，仅作发现线索'},
+                source='list_ocr', campaign_id=campaign_id, run_id=run_id,
+                shop_id=shop_id, note='列表屏 OCR 原始证据')
+        with timing.phase('db_commit', 'persist list screen'):
+            rec = self.store.record_list_screen(
+                scan_id, screen_no=screen_no, signature=signature, cards=cards,
+                end_marker=end_marker, evidence_id=screen_ev, unrecognized=unrecognized,
+                now=self.now_fn(), card_status='listed_only')
+        timing.counter('list_screen_persisted')
+        if rec['repeat_cards']:
+            timing.counter('repeat_card_skipped', rec['repeat_cards'])
+        anchor = {'screen_no': screen_no, 'screen_sig': signature, 'end_marker': bool(end_marker)}
+        self.store.update_scan_anchor(scan_id, anchor=anchor)
+        self.store.heartbeat_run(run_id, now=self.now_fn(), steps_delta=1,
+                                 last_unit_key=f'list_screen:{screen_no}')
+        return anchor
+
+    @staticmethod
+    def _raw_lines(res) -> list[dict]:
+        return [{'text': ln.text, 'compact': util.compact(ln.text),
+                 'x': ln.x, 'y': ln.y, 'w': ln.w, 'h': ln.h} for ln in res.lines]
+
+    def _finish_list_complete(self, ctx: dict, scan_id: int, anchor: dict, scan_started: float,
+                              timing: TimingRecorder) -> dict:
+        wall_ms = max(0, int(round((self.clock() - scan_started) * 1000)))
+        self.store.finish_list_scan(scan_id, 'complete', end_marker=True, gap_detected=False,
+                                    wall_ms=wall_ms, stop_reason='', anchor=anchor,
+                                    now=self.now_fn())
+        timing.counter('list_scan_complete')
+        ctx['l1_complete'] = True
+        ctx['l1_status'] = 'complete'
+        self.store.record_run_event(ctx['run_id'], 'list_scan_finish', unit_key=f'scan:{scan_id}',
+                                    outcome='complete', reason_code='end_marker', now=self.now_fn())
+        return {'status': 'completed_slice', 'stop_code': 'list_completed',
+                'stop_detail': '到达可靠末页：列表层 L1 全店扫描完成', 'scan_id': scan_id,
+                'scan_status': 'complete', 'l1_complete': True, 'l1_status': 'complete'}
+
+    @staticmethod
+    def _list_only_cards(cards: list[dict]) -> list[dict]:
+        """仅列表层扫描的弱身份键：归一化标题哈希（无商品 ID，不冒充真实 item_id）。
+
+        同屏同名卡追加 #n；跨屏重复标题复用同一键 → record_list_screen 计为重复卡、不新增唯一卡。
+        """
+        import hashlib
+        counts: dict[str, int] = {}
+        out: list[dict] = []
+        for c in cards:
+            base = 'lk:' + hashlib.sha1(util.norm_label(c.get('title_raw', '')).encode('utf-8')).hexdigest()[:12]
+            n = counts.get(base, 0) + 1
+            counts[base] = n
+            c2 = dict(c)
+            c2['card_key'] = base if n == 1 else f'{base}#{n}'
+            c2['occurrence'] = n
+            out.append(c2)
+        return out
+
+    def _run_list_impl(self, ctx: dict, *, max_screens: int, max_seconds: float,
+                       resume: bool, timing: TimingRecorder) -> dict[str, Any]:
+        """L1 列表层全店扫描：只读“全部宝贝”列表逐屏 OCR/解析/落库，不进入任何详情/面板。
+
+        - 每屏保存原始 OCR 证据、屏幕/卡片（card_status=listed_only）、锚点与心跳；
+        - 可靠末页标记 → complete；连续两次无有效进展 → paused_no_progress（不认定完成）；
+        - 切片/时限到达 → 保留 in_progress 断点，可在当前屏锚点一致时原地续扫；
+        - 遇 AccessBlocked 由 run() 统一停止并锁死设备，不再有任何设备动作。
+        """
+        store = self.store
+        gate = self.gate
+        campaign_id = ctx['campaign_id']
+        run_id = ctx['run_id']
+        shop = ctx['shop']
+        deadline = self.clock() + float(max_seconds)
+
+        scan = store.get_resumable_scan(shop['id']) if resume else None
+        resumed_in_place = False
+        res = None
+        if scan:
+            try:
+                info = self._list_check_info(ctx)
+                if info.get('short') == 'ShopActivity':
+                    with timing.phase('ocr_list', 'resume anchor OCR'):
+                        cand = gate.capture_ocr_fast() if not self.legacy_list_capture else gate.capture_ocr()
+                    _check_ocr_blocked(cand)
+                    anchor_saved = json.loads(scan.get('anchor_json') or '{}')
+                    saved_sig = anchor_saved.get('screen_sig') or ''
+                    cur_sig = parsing.list_signature(cand.lines)
+                    if (saved_sig and cur_sig == saved_sig and parsing.is_list_ocr(cand.lines)
+                            and self._shop_context_matches(info, cand, shop)):
+                        resumed_in_place = True
+                        res = cand
+                        ctx['scan_id'] = int(scan['id'])
+                        store.update_scan_resume(scan['id'], run_id=run_id, status='in_progress')
+                        timing.counter('scan_resumed_in_place')
+                        store.record_run_event(run_id, 'scan_resume', unit_key=f"scan:{scan['id']}",
+                                               outcome='in_place', reason_code='anchor_match',
+                                               now=self.now_fn())
+            except AccessBlocked:
+                raise
+            except Exception:
+                resumed_in_place = False
+        if not resumed_in_place:
+            with timing.phase('navigation', 'open shop url'):
+                gate.start_url(shop['url'])
+            self.sleep(0.05)
+            shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
+            ctx['shop'] = shop
+            if check_limits_wall_only(self.clock(), deadline):
+                return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                        'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+            res = self._enter_all_items(ctx, shop, timing)
+            old_scan_id = int(scan['id']) if scan else None
+            if scan:
+                store.finish_list_scan(
+                    scan['id'], 'rescan_replaced', end_marker=bool(scan.get('end_marker')),
+                    gap_detected=True, wall_ms=int(scan.get('wall_ms') or 0),
+                    stop_reason='中断后重扫定位替代；旧快照保留', now=self.now_fn())
+            scan_id = store.create_list_scan(
+                campaign_id, run_id, shop['id'], resumed_from_scan_id=old_scan_id,
+                rescan=bool(scan), now=self.now_fn())
+            ctx['scan_id'] = scan_id
+            store.record_run_event(run_id, 'list_scan_start', unit_key=f'scan:{scan_id}',
+                                   outcome='rescan' if old_scan_id else 'fresh',
+                                   reason_code='rescan_after_interrupt' if old_scan_id else '',
+                                   now=self.now_fn())
+
+        scan_id = int(ctx['scan_id'])
+        scan_row = store.get_list_scan(scan_id) or {}
+        scan_started = self.clock()
+        screen_no = int(scan_row.get('screens') or 0)
+        current_screen_persisted = resumed_in_place
+        prefetched = None
+        anchor: dict[str, Any] = {}
+        prev_cards: list[dict] = []
+        prev_end = False
+
+        while True:
+            if not current_screen_persisted:
+                if res is None:
+                    res = self._list_capture(timing)
+                _check_ocr_blocked(res)
+                info = self._list_check_info(ctx)
+                if info.get('short') != 'ShopActivity':
+                    raise RuntimeError('列表扫描时页面不在店铺页：' + (info.get('short') or '未知'))
+                if prefetched is not None:
+                    cards, unrecognized, end_marker, signature = prefetched
+                    prefetched = None
+                else:
+                    with timing.phase('ocr_extract', 'extract list cards'):
+                        cards, unrecognized = parsing.extract_list_cards(res.lines, shop)
+                        end_marker = parsing.list_end_marker(res.lines)
+                        signature = parsing.list_signature(res.lines)
+                screen_no += 1
+                anchor = self._persist_list_screen(
+                    campaign_id=campaign_id, run_id=run_id, shop_id=shop['id'], scan_id=scan_id,
+                    screen_no=screen_no, res=res, cards=self._list_only_cards(cards),
+                    unrecognized=unrecognized, end_marker=bool(end_marker),
+                    signature=signature, raw_lines=self._raw_lines(res), timing=timing)
+                prev_cards = cards
+                prev_end = bool(end_marker)
+                current_screen_persisted = True
+            else:
+                with timing.phase('ocr_extract', 'extract list cards (resume anchor)'):
+                    prev_cards, _unrec = parsing.extract_list_cards(res.lines, shop)
+                    prev_end = bool(parsing.list_end_marker(res.lines))
+                    saved = json.loads((store.get_list_scan(scan_id) or {}).get('anchor_json') or '{}')
+                    anchor = {'screen_no': screen_no,
+                              'screen_sig': saved.get('screen_sig') or parsing.list_signature(res.lines),
+                              'end_marker': prev_end}
+            if prev_end:
+                return self._finish_list_complete(ctx, scan_id, anchor, scan_started, timing)
+            if screen_no >= int(max_screens) or self.clock() >= deadline:
+                store.update_scan_anchor(scan_id, anchor=anchor)
+                return {'status': 'completed_slice', 'stop_code': 'slice_limit',
+                        'stop_detail': f'达到列表扫描切片上限（screens={screen_no}, max_screens={max_screens}, '
+                                       f'max_seconds={max_seconds}），保留断点可续扫',
+                        'scan_id': scan_id, 'scan_status': 'in_progress',
+                        'l1_complete': False}
+
+            advanced = None
+            for attempt in range(2):
+                if self.legacy_list_capture:
+                    # 基线路径：既有 input swipe + 固定静置等待
+                    with timing.phase('navigation', 'list swipe'):
+                        gate.swipe(540, 1900, 540, 800, 420)
+                    timing.counter('list_swipe')
+                    self.sleep(0.05)
+                else:
+                    # 优化路径：drag-hold-release 稳定滚动（无惯性，抬手即静止），见 AdbDevice.drag_scroll
+                    with timing.phase('navigation', 'list drag-hold scroll'):
+                        gate.drag_scroll(540, 1900, 800)
+                    timing.counter('list_swipe')
+                cand = self._list_capture(timing)
+                _check_ocr_blocked(cand)
+                self._list_check_info(ctx)
+                with timing.phase('ocr_extract', 'list advance check'):
+                    cand_cards, cand_unrec = parsing.extract_list_cards(cand.lines, shop)
+                    cand_end = parsing.list_end_marker(cand.lines)
+                    ok = parsing.cards_advanced(prev_cards, cand_cards, before_end=prev_end,
+                                                cand_end=cand_end)
+                    if self.legacy_list_capture:
+                        # 基线路径：不预取，下一屏落库时再次聚类解析（与既有 runner 逐屏流程一致）
+                        cand_pack = None
+                    else:
+                        cand_sig = parsing.list_signature(cand.lines)
+                        cand_pack = (cand_cards, cand_unrec, bool(cand_end), cand_sig)
+                if ok:
+                    advanced = (cand, cand_pack)
+                    break
+                timing.counter('empty_scroll')
+                store.record_run_event(run_id, 'list_no_progress', unit_key=f'scan:{scan_id}',
+                                       outcome='no_advance', reason_code='empty_scroll',
+                                       detail=f'attempt={attempt + 1} screen={screen_no}',
+                                       now=self.now_fn())
+            if advanced is None and not self.legacy_list_capture:
+                # 快速路径只 OCR 列表内容带：末页标记若位于带外，用标准全屏 OCR 确认一次再判定（不降低判定标准）
+                with timing.phase('ocr_list', 'full screen confirm OCR'):
+                    full = gate.capture_ocr()
+                _check_ocr_blocked(full)
+                self._list_check_info(ctx)
+                if parsing.list_end_marker(full.lines) and not parsing.list_end_marker(res.lines):
+                    with timing.phase('ocr_extract', 'extract list cards (end screen)'):
+                        end_cards, end_unrec = parsing.extract_list_cards(full.lines, shop)
+                        end_sig = parsing.list_signature(full.lines)
+                    if end_sig != (anchor.get('screen_sig') or ''):
+                        screen_no += 1
+                        anchor = self._persist_list_screen(
+                            campaign_id=campaign_id, run_id=run_id, shop_id=shop['id'],
+                            scan_id=scan_id, screen_no=screen_no, res=full,
+                            cards=self._list_only_cards(end_cards), unrecognized=end_unrec,
+                            end_marker=True, signature=end_sig,
+                            raw_lines=self._raw_lines(full), timing=timing)
+                    return self._finish_list_complete(ctx, scan_id, anchor, scan_started, timing)
+            if advanced is None:
+                timing.counter('no_progress_pause')
+                wall_ms = max(0, int(round((self.clock() - scan_started) * 1000)))
+                store.finish_list_scan(
+                    scan_id, 'paused_no_progress', end_marker=False, gap_detected=True,
+                    wall_ms=wall_ms,
+                    stop_reason='列表连续两次无有效进展且未见可靠末页标记，暂停（不认定完成/不推断下架）',
+                    anchor=anchor, now=self.now_fn())
+                store.record_run_event(run_id, 'list_scan_finish', unit_key=f'scan:{scan_id}',
+                                       outcome='paused_no_progress', reason_code='list_no_progress',
+                                       now=self.now_fn())
+                return {'status': 'paused_owner', 'stop_code': 'list_no_progress',
+                        'stop_detail': '列表连续两次无有效进展且无末页标记', 'scan_id': scan_id,
+                        'scan_status': 'paused_no_progress', 'l1_complete': False}
+            res, prefetched = advanced
+            current_screen_persisted = False
 
     # ------------------------------------------------------------------ 定向商品（直连详情，不依赖动态列表切片）
     def _run_direct_impl(self, ctx: dict, items: list[str], *, max_products: int,

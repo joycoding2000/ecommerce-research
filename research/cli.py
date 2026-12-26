@@ -90,11 +90,15 @@ def cmd_run(args) -> int:
         evidence = EvidenceStore(store, ev_dir)
         device = AdbDevice()
         r = runner_mod.Runner(store, evidence, device, stale_after_seconds=args.stale_seconds,
-                              allow_cart_fallback=bool(args.allow_cart_fallback))
+                              allow_cart_fallback=bool(args.allow_cart_fallback),
+                              legacy_list_capture=bool(getattr(args, 'legacy_capture', False)))
+        mode = ('l1_list' if getattr(args, 'list_only', False)
+                else ('l1_only' if args.l1_only else 'l1_l2'))
         summary = r.run(
             args.campaign, args.shop, max_products=args.max_products,
-            max_seconds=args.max_seconds, mode='l1_only' if args.l1_only else 'l1_l2',
-            resume=not args.no_resume, direct_items=getattr(args, 'direct_item', None))
+            max_seconds=args.max_seconds, mode=mode,
+            resume=not args.no_resume, direct_items=getattr(args, 'direct_item', None),
+            max_screens=getattr(args, 'max_screens', 200))
         print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
         return 0 if summary.get('status') in ('completed_slice',) else 3
     finally:
@@ -238,6 +242,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--max-products', type=int, default=10)
     s.add_argument('--max-seconds', type=float, default=900.0)
     s.add_argument('--l1-only', action='store_true')
+    s.add_argument('--list-only', action='store_true',
+                   help='L1 列表层全店扫描：只读“全部宝贝”列表逐屏 OCR/落库，不进入任何详情；与 --l1-only（进详情的基础信息）口径不同')
+    s.add_argument('--max-screens', type=int, default=200,
+                   help='--list-only 的屏幕数切片上限（默认 200；达上限保留断点可原地续扫）')
+    s.add_argument('--legacy-capture', action='store_true',
+                   help='--list-only 对照基线：使用旧式全屏 screencap -p OCR 路径（默认使用原始帧 gzip+裁剪快速路径）')
     s.add_argument('--no-resume', action='store_true')
     s.add_argument('--direct-item', action='append', default=None,
                    help='定向商品 ID（可重复）：直连商品详情，不依赖动态列表切片；仍做商品ID/店铺归属/标题/品牌身份校验')

@@ -7,8 +7,12 @@
 """
 from __future__ import annotations
 
+import gzip
+import os
 import re
+import struct
 import subprocess
+import tempfile
 import time
 from io import BytesIO
 from typing import Any
@@ -21,7 +25,8 @@ ACTIVITY_DETAIL = 'TTDetailActivity'
 VERIFY_ACTIVITIES = ('Ext2ContainerActivity', 'AlibcLoginActivity')
 
 DEVICE_COUNTER_KEYS = ('act_info', 'dump_ui', 'capture_ocr', 'screencap', 'tap', 'swipe',
-                       'back', 'start_url', 'region_png', 'gallery_tap')
+                       'drag_scroll', 'back', 'start_url', 'region_png', 'gallery_tap',
+                       'fast_capture', 'fast_fallback')
 
 
 def is_access_blocked(exc: BaseException) -> bool:
@@ -81,11 +86,23 @@ class SafetyGate:
     def capture_ocr(self):
         return self._invoke('capture_ocr')
 
+    def capture_ocr_fast(self):
+        """列表页快速截屏 OCR；底层设备不支持时退回标准 capture_ocr。"""
+        if not hasattr(self.device, 'capture_ocr_fast'):
+            return self._invoke('capture_ocr')
+        return self._invoke('capture_ocr_fast')
+
     def tap(self, x: int, y: int):
         return self._invoke('tap', x, y)
 
     def swipe(self, *args, **kwargs):
         return self._invoke('swipe', *args, **kwargs)
+
+    def drag_scroll(self, *args, **kwargs):
+        """列表逐屏稳定滚动（drag-hold-release，抬手前停顿消除惯性）；设备不支持时退回 swipe。"""
+        if not hasattr(self.device, 'drag_scroll'):
+            return self._invoke('swipe', 540, 1900, 540, 800, 420)
+        return self._invoke('drag_scroll', *args, **kwargs)
 
     def back(self):
         return self._invoke('back')
@@ -202,6 +219,82 @@ class AdbDevice:
         if m:
             raise AccessBlocked(m.group(0))
         res.image_png = png  # 仅内存像素判定；不落盘、不写数据库
+        return res
+
+    def capture_ocr_fast(self):
+        """列表页快速截屏 + 本地 OCR（只读，不进入任何页面/按钮）。
+
+        路径：`adb exec-out "screencap | gzip -1"`（原始 RGBA 在设备端轻量压缩，避免设备端 PNG 编码的
+        高耗时）→ 本机内存解压并按布局比例裁出列表内容带 → 写系统临时 PNG → 本机 Windows OCR →
+        立即删除临时文件。保留与 capture_ocr 相同的阻断关键字检查（AccessBlocked）。
+        缺少 Pillow 时退回标准 capture_ocr，不改变安全口径。
+        """
+        import ocr
+        from ocr import compact
+        # 1080x2400 布局档案：设备端即裁出列表内容带（去掉顶部状态/搜索栏与底部导航），
+        # 只压缩/传输内容带原始 RGBA；纵向裁剪不改变列 x 与相对布局关系。
+        self.counters['capture_ocr'] += 1
+        self.counters['screencap'] += 1
+        self.counters['fast_capture'] = self.counters.get('fast_capture', 0) + 1
+        cw, ch = 1080, 1960
+        profile_ok = False
+        gz = b''
+        if getattr(self, 'width', 1080) == 1080 and getattr(self, 'height', 2400) == 2400:
+            gz = self._run(['exec-out',
+                            'screencap | dd bs=4320 skip=300 count=1960 2>/dev/null | gzip -1'],
+                           timeout=20)
+            if gz:
+                try:
+                    raw = gzip.decompress(gz)
+                    profile_ok = len(raw) == cw * ch * 4
+                except OSError:
+                    profile_ok = False
+        if not profile_ok:
+            gz = self._run(['exec-out', 'screencap | gzip -1'], timeout=20)
+            if not gz:
+                raise ValueError('截图失败')
+            try:
+                raw = gzip.decompress(gz)
+            except OSError as exc:
+                raise ValueError('截图压缩数据无法解压') from exc
+            if len(raw) < 16:
+                raise ValueError('截图原始数据过短')
+            w, h, fmt = struct.unpack('<III', raw[:12])
+            if not (0 < w <= 4096 and 0 < h <= 8192 and fmt == 1 and len(raw) >= 16 + w * h * 4):
+                raise ValueError(f'未知截图格式或尺寸（w={w}, h={h}, fmt={fmt}）')
+            top = max(0, min(int(round(h * 300 / 2400.0)), h - 160))
+            bottom = max(top + 160, min(int(round(h * 2260 / 2400.0)), h))
+            cw, ch = w, bottom - top
+            try:
+                from PIL import Image
+            except Exception:
+                self.counters['fast_fallback'] = self.counters.get('fast_fallback', 0) + 1
+                return self.capture_ocr()
+            full = Image.frombuffer('RGBA', (w, h), raw[16:16 + w * h * 4], 'raw', 'RGBA', 0, 1).convert('RGB')
+            region = full.crop((0, top, w, bottom))
+        else:
+            try:
+                from PIL import Image
+            except Exception:
+                self.counters['fast_fallback'] = self.counters.get('fast_fallback', 0) + 1
+                return self.capture_ocr()
+            region = Image.frombuffer('RGBA', (cw, ch), raw, 'raw', 'RGBA', 0, 1).convert('RGB')
+        # 无损 BMP 写入系统临时文件（比 PNG 编码更快，OCR 解码更快），识别后立即删除
+        fd, path = tempfile.mkstemp(suffix='.bmp', prefix='ecom_ocr_')
+        os.close(fd)
+        try:
+            region.save(path, format='BMP')
+            res = ocr.recognize_file(path)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        res.image_png = b''
+        joined = ''.join(compact(ln.text) for ln in res.lines)
+        m = BLOCK_RE.search(joined)
+        if m:
+            raise AccessBlocked(m.group(0))
         return res
 
     @staticmethod
@@ -358,6 +451,29 @@ class AdbDevice:
         self._text(['shell', 'input', 'swipe', str(int(x1)), str(int(y1)),
                     str(int(x2)), str(int(y2)), str(int(duration))])
         time.sleep(0.5)
+
+    def drag_scroll(self, x: int = 540, y1: int = 1900, y2: int = 800,
+                    hold_seconds: float = 0.15) -> None:
+        """列表逐屏稳定滚动：单次 shell 内 motionevent DOWN→MOVE×3→停顿→UP。
+
+        抬手前停顿使抬手速度为零，不产生惯性 fling：手势结束后的页面位置即为最终静止位置
+        （实测抬手后立即两次 OCR 结果一致），无需再等固定 fling 静置；滚动位移=手指位移，
+        便于保证相邻屏重叠连续性。只发送普通触摸滑动，不点击任何元素。
+        """
+        self.counters['swipe'] += 1
+        self.counters['drag_scroll'] = self.counters.get('drag_scroll', 0) + 1
+        x, y1, y2 = int(x), int(y1), int(y2)
+        mids = [int(round(y1 + (y2 - y1) * k / 3.0)) for k in (1, 2)]
+        cmd = '; '.join([
+            f'input motionevent DOWN {x} {y1}',
+            f'input motionevent MOVE {x} {mids[0]}',
+            f'input motionevent MOVE {x} {mids[1]}',
+            f'input motionevent MOVE {x} {y2}',
+            f'sleep {max(0.05, float(hold_seconds)):.2f}',
+            f'input motionevent UP {x} {y2}',
+        ])
+        self._text(['shell', cmd], timeout=25)
+        time.sleep(0.05)
 
     def back(self) -> None:
         self.counters['back'] += 1

@@ -381,6 +381,154 @@ class TestRunnerEndToEnd(unittest.TestCase):
             store.close()
 
 
+class TestRunnerListSurvey(unittest.TestCase):
+    """L1 列表层全店扫描（--list-only）：不进详情、末页才 complete、切片续扫、无进展暂停、验证锁死。"""
+
+    @staticmethod
+    def _products(n=6):
+        return [simple_product(f'8100{i:02d}', f'龙牙列表铺底测试商品{i}防风外套', colors=('黑色',),
+                               sizes=('M',), price_cents=29900 + i * 100)
+                for i in range(n)]
+
+    def test_list_only_full_scan_reaches_reliable_end_without_detail_visits(self):
+        products = self._products(6)
+        env = setup_env(products, per_screen=2)
+        store, device = env['store'], env['device']
+        try:
+            res = env['runner']().run(env['cid'], 0, max_seconds=600, mode='l1_list', max_screens=200)
+            self.assertEqual(res['status'], 'completed_slice')
+            self.assertEqual(res['stop_code'], 'list_completed')
+            self.assertTrue(res['l1_complete'])
+            self.assertEqual(res['scan_status'], 'complete')
+            scan = store.get_list_scan(res['scan_id'])
+            self.assertEqual(scan['status'], 'complete')
+            self.assertEqual(scan['end_marker'], 1)
+            self.assertEqual(scan['screens'], 3)
+            self.assertEqual(scan['cards_unique'], 6)
+            self.assertEqual(scan['cards_seen'], 6)
+            self.assertEqual(scan['gap_detected'], 0)
+            cards = store.get_list_cards(res['scan_id'])
+            self.assertEqual(len(cards), 6)
+            self.assertTrue(all(c['status'] == 'listed_only' for c in cards))
+            self.assertEqual({c['title_raw'] for c in cards}, {p.list_title for p in products})
+            # 绝不进入详情/SKU 面板/购物车/收藏等动作
+            self.assertEqual(device.detail_enters, 0)
+            self.assertEqual(device.panel_opens, 0)
+            self.assertEqual(device.forbidden_taps, [])
+            self.assertEqual(device.wrong_taps, [])
+            self.assertEqual(len(store.list_products()), 0)
+            self.assertEqual(store.get_run(res['run_id'])['status'], 'completed_slice')
+            self.assertEqual(res['counters'].get('list_scan_complete'), 1)
+            self.assertEqual(res['counters'].get('list_screen_persisted'), 3)
+            self.assertEqual(res['counters'].get('list_swipe'), 2)
+            # 默认使用快速截屏路径（夹具记录 capture_ocr_fast）
+            self.assertTrue(any(c[0] == 'capture_ocr_fast' for c in device.calls))
+            # 仅列表层：不写 L1 详情观察/SKU 观察/商品覆盖
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM product_observations').fetchone()[0], 0)
+            self.assertEqual(store.db.execute('SELECT COUNT(*) FROM sku_observations').fetchone()[0], 0)
+            timings = set(store.timing_summary(res['run_id']).keys())
+            self.assertTrue({'ocr_list', 'ocr_extract', 'navigation', 'db_commit'} <= timings)
+            self.assertEqual(cli.verify_store(store, env['evidence']), [])
+        finally:
+            store.close()
+
+    def test_list_only_slice_limit_resumes_in_place_without_recount_or_reopen(self):
+        env = setup_env(self._products(6), per_screen=2)
+        store, device = env['store'], env['device']
+        try:
+            r1 = env['runner']().run(env['cid'], 0, max_seconds=600, mode='l1_list', max_screens=1)
+            self.assertEqual(r1['status'], 'completed_slice')
+            self.assertEqual(r1['stop_code'], 'slice_limit')
+            self.assertFalse(r1.get('l1_complete', False))
+            scan = store.get_list_scan(r1['scan_id'])
+            self.assertEqual(scan['status'], 'in_progress')
+            self.assertEqual(scan['screens'], 1)
+            self.assertEqual(scan['cards_unique'], 2)
+            starts_after_first = sum(1 for c in device.calls if c[0] == 'start_url')
+            # 夹具仍停留在第 1 屏（与保存的屏幕锚点一致）→ 原地续扫同一 scan
+            r2 = env['runner']().run(env['cid'], 0, max_seconds=600, mode='l1_list', max_screens=200)
+            self.assertEqual(r2['stop_code'], 'list_completed')
+            self.assertEqual(r2['scan_id'], r1['scan_id'])
+            self.assertEqual(r2['counters'].get('scan_resumed_in_place'), 1)
+            self.assertEqual(sum(1 for c in device.calls if c[0] == 'start_url'), starts_after_first)
+            scan2 = store.get_list_scan(r1['scan_id'])
+            self.assertEqual(scan2['status'], 'complete')
+            self.assertEqual(scan2['screens'], 3)
+            self.assertEqual(scan2['cards_unique'], 6)
+            cards = store.get_list_cards(r1['scan_id'])
+            self.assertEqual(len(cards), 6)
+            self.assertEqual(len({c['card_key'] for c in cards}), 6)
+            self.assertEqual(device.detail_enters, 0)
+        finally:
+            store.close()
+
+    def test_list_only_does_not_claim_complete_on_no_progress(self):
+        env = setup_env(self._products(3), per_screen=2,
+                        device_kwargs={'stall_swipe': True, 'hide_end_marker': True})
+        store, device = env['store'], env['device']
+        try:
+            res = env['runner']().run(env['cid'], 0, max_seconds=600, mode='l1_list')
+            self.assertEqual(res['status'], 'paused_owner')
+            self.assertEqual(res['stop_code'], 'list_no_progress')
+            self.assertFalse(res.get('l1_complete', False))
+            scan = store.get_list_scan(res['scan_id'])
+            self.assertEqual(scan['status'], 'paused_no_progress')
+            self.assertEqual(scan['end_marker'], 0)
+            self.assertEqual(scan['gap_detected'], 1)
+            self.assertEqual(res['counters'].get('empty_scroll'), 2)
+            self.assertEqual(res['counters'].get('no_progress_pause'), 1)
+            self.assertEqual(device.detail_enters, 0)
+        finally:
+            store.close()
+
+    def test_list_only_block_stops_all_device_actions(self):
+        env = setup_env(self._products(4), per_screen=2,
+                        device_kwargs={'block_on': {'list_ocr'}})
+        store, device, gate = env['store'], env['device'], env['gate']
+        try:
+            res = env['runner']().run(env['cid'], 0, max_seconds=600, mode='l1_list')
+            self.assertEqual(res['status'], 'blocked_verify')
+            self.assertEqual(res['stop_code'], 'access_blocked')
+            self.assertEqual(res['counters'].get('blocked_verify'), 1)
+            self.assertEqual(gate.post_block_calls, 0)
+            self.assertNotIn(device.calls[-1][0], ('tap', 'swipe', 'back', 'start_url'))
+            self.assertEqual(device.detail_enters, 0)
+            ev = store.get_evidence(res['blocked_evidence_id'])
+            self.assertEqual(ev['kind'], 'blocked_page')
+        finally:
+            store.close()
+
+    def test_list_only_block_on_swipe_after_stops_before_any_more_action(self):
+        env = setup_env(self._products(4), per_screen=2,
+                        device_kwargs={'block_on': {'list_swipe_after'}})
+        store, device, gate = env['store'], env['device'], env['gate']
+        try:
+            res = env['runner']().run(env['cid'], 0, max_seconds=600, mode='l1_list')
+            self.assertEqual(res['status'], 'blocked_verify')
+            self.assertEqual(gate.post_block_calls, 0)
+            scrolls = [c for c in device.calls if c[0] in ('swipe', 'drag_scroll')]
+            self.assertEqual(len(scrolls), 1)
+            self.assertIn(device.calls[-1][0], ('capture_ocr_fast', 'capture_ocr'))
+            self.assertNotIn(device.calls[-1][0], ('tap', 'swipe', 'drag_scroll', 'back', 'start_url'))
+            self.assertEqual(device.detail_enters, 0)
+        finally:
+            store.close()
+
+    def test_legacy_capture_baseline_path_uses_full_screencap_ocr_only(self):
+        env = setup_env(self._products(4), per_screen=2)
+        store, device = env['store'], env['device']
+        try:
+            res = env['runner'](legacy_list_capture=True).run(env['cid'], 0, max_seconds=600,
+                                                              mode='l1_list')
+            self.assertEqual(res['stop_code'], 'list_completed')
+            self.assertTrue(res['l1_complete'])
+            self.assertFalse(any(c[0] == 'capture_ocr_fast' for c in device.calls))
+            self.assertEqual(store.get_list_scan(res['scan_id'])['cards_unique'], 4)
+            self.assertEqual(device.detail_enters, 0)
+        finally:
+            store.close()
+
+
 class TestRunnerSafetyAndState(unittest.TestCase):
     def _assert_blocked(self, env, res):
         store, device, gate = env['store'], env['device'], env['gate']

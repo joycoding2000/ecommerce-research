@@ -211,6 +211,34 @@ class TestCoreParsingIdentity(unittest.TestCase):
         self.assertEqual(len(dup_cards), 2)
         self.assertNotEqual(dup_cards[0]['card_key'], dup_cards[1]['card_key'])
 
+    def test_list_ocr_rejects_campaign_notice_line_as_title(self):
+        """复现：活动/统计说明长句出现在卡片上方时会抢在真实标题前被选为标题（真机 49 屏部分扫描发现 1 例）。
+        修复要求：拒绝说明文案作为标题候选；真实标题仍被正确选中；仅剩说明文案的卡记未识别、不编造标题。"""
+        from ocr import OcrLine
+        # 合成样例（不复制真实商品/页面原文数据）：说明句 + 真实标题 + 价格行
+        notice = '活动说明：龙牙线上线下系列累计销量，统计截至2026年12月20日。'
+        real_title = '〖龙牙〗三代轻量抓绒外套'
+        lines = [
+            OcrLine('综合', 30, 120, 80, 36), OcrLine('销量', 140, 120, 80, 36),
+            OcrLine('价格', 250, 120, 80, 36),
+            OcrLine(notice, 38, 1432, 700, 40),
+            OcrLine(real_title, 42, 1476, 400, 44),
+            OcrLine('¥299优惠后已售12', 38, 1542, 380, 40),
+        ]
+        cards, unrecognized = parsing.extract_list_cards(lines, {'brand_target': '龙牙'})
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(unrecognized, 0)
+        self.assertEqual(cards[0]['title_raw'], real_title)
+        self.assertEqual(cards[0]['price_cents'], 29900)
+        # 只有说明文案、没有真实标题时：不把说明句当标题，记未识别
+        only_notice = [ln for ln in lines if ln.text != real_title]
+        cards2, unrecognized2 = parsing.extract_list_cards(only_notice, {'brand_target': '龙牙'})
+        self.assertEqual(cards2, [])
+        self.assertGreaterEqual(unrecognized2, 1)
+        # 带逗号/句号的长句（>28 字）即使不含说明关键词也不作标题
+        self.assertFalse(parsing.is_title_candidate('龙牙系列户外服装,多场景适用,本店推荐,活动正在进行中,欢迎选购哦。'))
+        self.assertTrue(parsing.is_title_candidate(real_title))
+
     def test_panel_inventory_noise_rejected(self):
         fixture = [
             ('颜色（6）', 48, 870, 260, 40),

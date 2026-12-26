@@ -685,8 +685,13 @@ class Store:
 
     def record_list_screen(self, scan_id: int, *, screen_no: int, signature: str,
                            cards: list[dict], end_marker: bool, evidence_id: int,
-                           unrecognized: int = 0, now: str | None = None) -> dict[str, Any]:
-        """同一事务写入屏幕与去重后的卡片；重复卡不新增，返回新增卡与重复计数。"""
+                           unrecognized: int = 0, now: str | None = None,
+                           card_status: str = 'pending') -> dict[str, Any]:
+        """同一事务写入屏幕与去重后的卡片；重复卡不新增，返回新增卡与重复计数。
+
+        card_status='pending' 表示等待进入详情（L1+L2 列表流程）；仅列表铺底（L1 列表层，不进详情）
+        使用 'listed_only'，明确区分未进详情，不冒充已访问/已核价。
+        """
         ts = now or util.now_iso()
         new_cards: list[dict] = []
         repeat_cards = 0
@@ -714,14 +719,14 @@ class Store:
                        tap_x, tap_y, title_raw, price_text, price_label, price_cents, sales_raw,
                        extras_json, rank_raw, brand_hint, brand_evidence, status, evidence_id,
                        created_at, updated_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)''',
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                     (scan_id, screen_no, key, int(card.get('occurrence', 1)), card.get('col', ''),
                      int(card.get('tap_x') or 0), int(card.get('tap_y') or 0),
                      card.get('title_raw', ''), card.get('price_text', ''), card.get('price_label', ''),
                      card.get('price_cents'), card.get('sales_raw', ''),
                      json.dumps(card.get('extras', []), ensure_ascii=False),
                      card.get('rank_raw', ''), card.get('brand_hint', 'unknown'),
-                     card.get('brand_evidence', ''), evidence_id, ts, ts))
+                     card.get('brand_evidence', ''), card_status, evidence_id, ts, ts))
                 new_cards.append({**card, 'id': int(cur.lastrowid), 'evidence_id': evidence_id})
             self.db.execute(
                 'UPDATE list_screens SET new_cards=? WHERE scan_id=? AND screen_no=?',

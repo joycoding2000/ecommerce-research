@@ -409,6 +409,11 @@ class FakeDevice:
             ])
         return OcrResult(1080, 2400, [])
 
+    def capture_ocr_fast(self) -> OcrResult:
+        """离线夹具的快速路径：与 capture_ocr 同数据源，仅记录调用名（不改变夹具语义）。"""
+        self._rec('capture_ocr_fast', self.state)
+        return self.capture_ocr()
+
     def _panel_ocr(self, p: FakeProduct) -> list[OcrLine]:
         lines = [OcrLine('店铺优惠后¥299', 40, 520, 500, 44)]
         if p.sku:
@@ -500,6 +505,18 @@ class FakeDevice:
         if 'list_swipe_after' in self.block_on:
             self.block_on.discard('list_swipe_after')
             self.state = 'blocked'
+
+    def drag_scroll(self, x: int = 540, y1: int = 1900, y2: int = 800) -> None:
+        """离线夹具的稳定滚动：与 swipe 同样翻页，但记录为 drag_scroll。"""
+        self._rec('drag_scroll', f'{x},{y1}->{y2}')
+        self._clock_tick(0.05)
+        if self.state == 'list' and not self.stall_swipe:
+            if self.page < self._last_page():
+                self.page += 1
+            self.swipes += 1
+        if self._maybe_block_after('drag_scroll_after'):
+            pass
+        self._maybe_block_after('list_swipe_after')
 
     def back(self) -> None:
         self._rec('back', self.state)

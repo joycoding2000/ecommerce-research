@@ -40,6 +40,11 @@ TITLE_HINT_RE = re.compile(
     r'卫衣|T恤|POLO|衬衫|西[服装]|大衣|风衣|头灯|水壶|水杯|手电|帐篷|睡袋|眼镜|墨镜|毛巾|'
     r'刀|钳|伞|徽章|贴纸', re.I)
 BAD_TITLE_CHARS = re.compile(r'[《》丿、@\[\]{}]|^[^\u4e00-\u9fffA-Za-z]+$')
+# 列表页活动/说明文案（不是商品标题）：例如“满量源于龙牙线上线下…系列累计销量，统计截至2026年12月20日。”
+# 这类长句含品牌词+品类词，会被 TITLE_HINT_RE 命中；必须在标题候选阶段拒绝，否则会被当作卡片标题。
+NOTICE_TITLE_RE = re.compile(
+    r'统计截至|统计时间|累计销量|累计洎量|活动说明|活动时间|温馨提示|数据来源|最终解释|'
+    r'线上线下|满量|截至\s*\d{4}\s*年|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日')
 
 BRAND_ALIASES = {
     '龙牙': ('龙牙', 'dragon tooth', 'dragontooth'),
@@ -198,6 +203,10 @@ def is_title_candidate(text: str) -> bool:
         return False
     if BAD_TITLE_CHARS.search(c):
         return False
+    if NOTICE_TITLE_RE.search(c):
+        return False
+    if len(c) > 28 and re.search(r'[。，,；;]', c):
+        return False
     if re.fullmatch(r'[〖【\[(（].{1,12}[〗】\])）]', c):
         return False
     if ITEMS_RE.search(c) or c.startswith(('¥', '￥')):
@@ -334,6 +343,26 @@ def extract_list_cards(lines, shop: dict, width: int = 1080, height: int = 2400)
     return cards, unrecognized
 
 
+def cards_advanced(before_cards, cand_cards, *, before_end: bool = False,
+                   cand_end: bool = False) -> bool:
+    """已解析卡片序列的推进判定（纯函数，供 OCR 复用解析结果时避免重复聚类）。
+
+    仅认“出现归一化标题不同于上一屏卡片的新卡”或“新出现末页标记”；不做模糊相似合并，
+    避免把相似标题的另一页商品误判为未前进（不同标题一律视为新卡，身份仍需详情页 ID 核实）。
+    """
+    if cand_end and not before_end:
+        return True
+    if not cand_cards:
+        return False
+    before_norms = {util.norm_label(c.get('title_raw', '')) for c in before_cards}
+    before_norms.discard('')
+    for c in cand_cards:
+        norm = util.norm_label(c.get('title_raw', ''))
+        if norm and norm not in before_norms:
+            return True
+    return False
+
+
 def list_advanced(before_lines, cand_lines, shop: dict | None = None) -> bool:
     """滑动后是否真正前进：仅认新卡标题或新出现末页标记，忽略 OCR 抖动与促销动态。"""
     if list_end_marker(cand_lines) and not list_end_marker(before_lines):
@@ -341,15 +370,7 @@ def list_advanced(before_lines, cand_lines, shop: dict | None = None) -> bool:
     shop = shop or {'brand_target': ''}
     before_cards, _ = extract_list_cards(before_lines, shop)
     cand_cards, _ = extract_list_cards(cand_lines, shop)
-    if not before_cards or not cand_cards:
-        return False
-    before_norms = [util.norm_label(c['title_raw']) for c in before_cards]
-    for c in cand_cards:
-        norm = util.norm_label(c['title_raw'])
-        if not any(norm == b or SequenceMatcher(None, norm, b).ratio() >= 0.86
-                   for b in before_norms if b):
-            return True
-    return False
+    return cards_advanced(before_cards, cand_cards)
 
 
 # ---------------------------------------------------------------------------
