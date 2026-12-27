@@ -420,7 +420,19 @@ def _titles_compatible(a: str, b: str) -> bool:
         return False
     if na in nb or nb in na:
         return True
-    return SequenceMatcher(None, na, nb).ratio() >= 0.82
+    sm = SequenceMatcher(None, na, nb, autojunk=False)
+    if sm.ratio() >= 0.82:
+        return True
+    # 列表 OCR 标题常被截断或漏识别 1~2 个字；若较短标题的字符几乎按序全部出现在
+    # 较长标题中（长公共子序列覆盖率≥0.88 且至少有一段≥4字的连续匹配），视为兼容。
+    # 不同商品仅共享品牌/品类前缀时覆盖率低，不会误通过。
+    shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if len(shorter) < 6:
+        return False
+    blocks = SequenceMatcher(None, shorter, longer, autojunk=False).get_matching_blocks()
+    matched = sum(block.size for block in blocks)
+    longest = max((block.size for block in blocks), default=0)
+    return matched >= 6 and longest >= 4 and matched / len(shorter) >= 0.88
 
 
 def titles_compatible(a: str, b: str) -> bool:

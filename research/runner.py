@@ -39,6 +39,11 @@ def _ocr_joined(res) -> str:
     return ''.join(util.compact(ln.text) for ln in (getattr(res, 'lines', None) or []))
 
 
+def _is_login_activity(short: str) -> bool:
+    """淘宝账号选择/登录页：出现即停止全部设备动作（仅在详情打开等待中允许只读短暂过渡）。"""
+    return short == 'UserLoginActivity'
+
+
 def _check_ocr_blocked(res) -> None:
     m = BLOCK_RE.search(_ocr_joined(res))
     if m:
@@ -309,6 +314,41 @@ class Runner:
             info = self.gate.act_info()
         return info
 
+    def _wait_detail_activity(self, tries: int = 48, interval: float = 0.25):
+        """点击列表卡/直连后只读等待详情页出现（不点击、不返回）。
+
+        淘宝偶发以 UserLoginActivity 作为已登录会话的短暂路由过渡页：只在本地轮询
+        act_info 等待其进入 TTDetailActivity（绝不重复点击坐标）。若持续停留登录页，
+        按登录阻断抛出 AccessBlocked，后续零设备动作；若短暂过渡后回到店铺列表，
+        返回当前信息交由调用方按未打开详情处理。
+        """
+        info = self.gate.act_info()
+        login_seen = 0
+        shop_ticks = 0
+        for i in range(max(1, int(tries))):
+            short = info.get('short', '')
+            if is_verify_activity(short):
+                raise AccessBlocked('安全验证页面：' + short)
+            if short == 'TTDetailActivity':
+                return info
+            if short == 'UserLoginActivity':
+                login_seen += 1
+            elif short == 'ShopActivity':
+                if login_seen:
+                    return info
+                shop_ticks += 1
+                if shop_ticks >= 8:
+                    return info
+            else:
+                return info
+            if i == int(tries) - 1:
+                break
+            self.sleep(interval)
+            info = self.gate.act_info()
+        if info.get('short') == 'UserLoginActivity':
+            raise AccessBlocked('登录页面：UserLoginActivity 持续未进入详情，停止设备动作')
+        return info
+
     # ------------------------------------------------------------------ 实现
     def _run_impl(self, ctx: dict, *, max_products: int, max_seconds: float, mode: str,
                   resume: bool, timing: TimingRecorder) -> dict[str, Any]:
@@ -328,6 +368,8 @@ class Runner:
             ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
             if is_verify_activity(info.get('short', '')):
                 raise AccessBlocked('安全验证页面：' + info.get('short', ''))
+            if _is_login_activity(info.get('short', '')):
+                raise AccessBlocked('登录页面：' + info.get('short', ''))
             return info
 
         # 1) 尝试原地续扫或重新定位店铺
@@ -572,6 +614,8 @@ class Runner:
             ctx.setdefault('last_context', {})['activity_short'] = short
             if is_verify_activity(short):
                 raise AccessBlocked('安全验证页面：' + short)
+            if _is_login_activity(short):
+                raise AccessBlocked('登录页面：' + short)
             with timing.phase('ocr_list', 'shop page OCR'):
                 res = gate.capture_ocr()
             _check_ocr_blocked(res)
@@ -633,6 +677,8 @@ class Runner:
             short = info.get('short', '')
             if is_verify_activity(short):
                 raise AccessBlocked('安全验证页面：' + short)
+            if _is_login_activity(short):
+                raise AccessBlocked('登录页面：' + short)
             with timing.phase('ocr_list', 'gate list OCR'):
                 res = gate.capture_ocr()
             _check_ocr_blocked(res)
@@ -679,6 +725,8 @@ class Runner:
         ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
         if is_verify_activity(info.get('short', '')):
             raise AccessBlocked('安全验证页面：' + info.get('short', ''))
+        if _is_login_activity(info.get('short', '')):
+            raise AccessBlocked('登录页面：' + info.get('short', ''))
         return info
 
     def _persist_list_screen(self, *, campaign_id: int, run_id: int, shop_id: int, scan_id: int,
@@ -1004,6 +1052,8 @@ class Runner:
         short = info.get('short', '')
         if is_verify_activity(short):
             raise AccessBlocked('安全验证页面：' + short)
+        if _is_login_activity(short):
+            raise AccessBlocked('登录页面：' + short)
         ids = parsing.parse_shop_intent(info.get('intent', ''))
         seller_ok = bool(shop.get('seller_id') and ids.get('seller_id')
                          and str(ids['seller_id']) == str(shop['seller_id']))
@@ -1107,6 +1157,25 @@ class Runner:
             short = info.get('short', '')
             if is_verify_activity(short):
                 raise AccessBlocked('安全验证页面：' + short)
+            if short == 'UserLoginActivity':
+                raise AccessBlocked('登录页面：UserLoginActivity（点击前已停留在登录页，停止设备动作）')
+            if not direct and short != 'ShopActivity':
+                # 不在店铺列表时绝不再按列表坐标盲点；仅有限返回后由下一次受限尝试处理
+                store.record_run_event(run_id, 'detail_open_attempt', unit_key=unit_key,
+                                       outcome='failed', reason_code='not_shop_activity',
+                                       detail=f"attempt={attempt + 1} activity={short or '未知'}",
+                                       now=self.now_fn())
+                try:
+                    with timing.phase('navigation', 'recover back to list'):
+                        gate.back()
+                    timing.counter('back')
+                except AccessBlocked:
+                    raise
+                except Exception:
+                    pass
+                self.sleep(0.45)
+                self._wait_short_activity(('ShopActivity',), tries=8)
+                continue
             if direct:
                 with timing.phase('navigation', 'open direct item'):
                     gate.start_url(direct_url)
@@ -1116,7 +1185,7 @@ class Runner:
                     gate.tap(int(card.get('tap_x') or 0), int(card.get('tap_y') or 0))
                 timing.counter('detail_open_attempt')
             self.sleep(0.35)
-            info = self._wait_short_activity(('TTDetailActivity',), tries=8)
+            info = self._wait_detail_activity()
             ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
             if is_verify_activity(info.get('short', '')):
                 raise AccessBlocked('安全验证页面：' + info.get('short', ''))
@@ -1209,7 +1278,9 @@ class Runner:
                                           direct_shop_verified=direct_shop_verified)
         # 详情页有限滚动补采（仅真机设备提供该方法；离线 FakeDevice 保持原流程）；先收集再与 L1 同事务提交
         extras_data = None
-        if hasattr(gate.device, 'collect_detail_extras'):
+        # L1-only 只采核心身份/标题/展示价/销量；评价数量/参数/卖点属 L2 范围，跳过滚动补采
+        # 以减少无效滚动、整屏 OCR 与 UI 读取（仍保留顶部主页面已暴露的字段）。
+        if hasattr(gate.device, 'collect_detail_extras') and mode != 'l1_only':
             try:
                 with timing.phase('page_wait', 'detail extras scroll'):
                     extras = gate.collect_detail_extras() or {}
@@ -1490,6 +1561,8 @@ class Runner:
             ctx.setdefault('last_context', {})['activity_short'] = short
             if is_verify_activity(short):
                 raise AccessBlocked('安全验证页面：' + short)
+            if _is_login_activity(short):
+                raise AccessBlocked('登录页面：' + short)
             if short == 'ShopActivity':
                 res = None
                 try:
