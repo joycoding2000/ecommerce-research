@@ -215,12 +215,13 @@ class TestRunnerEndToEnd(unittest.TestCase):
             self.assertEqual(scans[0]['status'], 'rescan_replaced')
             self.assertEqual(scans[1]['rescan_after_interrupt'], 1)
             self.assertEqual(scans[1]['resumed_from_scan_id'], scans[0]['id'])
-            # L1 不重复；B 仅补 L2；已完成 A 重扫跳过；C 正常处理
-            self.assertEqual(len(store.get_product_observations(prod_a['id'])), 1)
-            self.assertEqual(len(store.get_product_observations(prod_b['id'])), l1_b_before)
+            # 新扫描必须重新核对真实 ID+卖家：A/B 重新进详情并写独立新观察；B 复用 SKU 会话补齐 L2；C 正常处理
+            self.assertEqual(len(store.get_product_observations(prod_a['id'])), 2)
+            self.assertEqual(len(store.get_product_observations(prod_b['id'])), l1_b_before + 1)
             prod_c = store.get_product_by_item(store.get_shop(0)['id'], '300003')
             self.assertIsNotNone(prod_c)
             self.assertEqual(len(store.get_product_observations(prod_c['id'])), 1)
+            self.assertEqual(len({o['run_id'] for o in store.get_product_observations(prod_a['id'])}), 2)
             # B 的 SKU 会话复用并补齐，观察不重复
             sessions_b2 = store.db.execute(
                 'SELECT * FROM sku_sessions WHERE product_id=?', (prod_b['id'],)).fetchall()
@@ -235,14 +236,16 @@ class TestRunnerEndToEnd(unittest.TestCase):
             self.assertEqual(len(prices_b), 4)
             self.assertEqual(store.get_product(prod_b['id'])['l2_status'], 'complete')
             self.assertEqual(store.get_sku_coverage(env['cid'], prod_b['id'])['l2_status'], 'complete')
-            # 设备访问次数：A 只进 1 次（重扫跳过），B 进 2 次（第二次只补 L2），C 进 1 次
-            self.assertEqual(device.detail_visits.get('300001'), 1)
+            # 设备访问次数：新扫描重核 A/B/C 各进详情 1 次（A/B 此前已各进 1 次）→ A=2,B=2,C=1
+            self.assertEqual(device.detail_visits.get('300001'), 2)
             self.assertEqual(device.detail_visits.get('300002'), 2)
             self.assertEqual(device.detail_visits.get('300003'), 1)
             c2 = res2['counters']
-            self.assertGreaterEqual(c2.get('revisit_skipped', 0), 1)
+            self.assertEqual(c2.get('revisit_skipped', 0), 0)
+            self.assertGreaterEqual(c2.get('revisit_reverified', 0), 2)
             self.assertEqual(c2.get('l2_resume_only'), 1)
-            self.assertEqual(c2.get('l1_resume_skipped'), 1)
+            self.assertEqual(c2.get('l1_resume_skipped', 0), 0)
+            self.assertGreaterEqual(c2.get('l1_observations', 0), 3)
             # 最终总有效价 A1+B4+C1=6
             self.assertEqual(len(store.query_valid_prices(env['cid'])), 6)
             self.assertEqual(cli.verify_store(store, env['evidence']), [])
@@ -273,7 +276,7 @@ class TestRunnerEndToEnd(unittest.TestCase):
             res2 = r2.run(env['cid'], 0, max_products=1, max_seconds=600)
             self.assertEqual(res2['status'], 'completed_slice')
             self.assertEqual(res2['stop_code'], 'slice_limit')
-            self.assertGreaterEqual(res2['counters'].get('revisit_skipped', 0), 1)
+            self.assertGreaterEqual(res2['counters'].get('revisit_reverified', 0), 1)
             self.assertGreaterEqual(res2['counters'].get('slice_skipped_not_counted', 0), 1)
             prod_b = store.get_product_by_item(store.get_shop(0)['id'], '301002')
             self.assertEqual(prod_b['l2_status'], 'complete')

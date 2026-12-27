@@ -116,8 +116,12 @@ def price_type_for_label(label: str) -> str:
     return ''
 
 
-def extract_price_entries(texts: list[str] | str) -> list[dict[str, Any]]:
-    """从页面原文行中提取价格条目（保留标签、原文、是否起价/区间）。"""
+def extract_price_entries(texts: list[str] | str, *, include_zero: bool = False) -> list[dict[str, Any]]:
+    """从页面原文行中提取价格条目（保留标签、原文、是否起价/区间）。
+
+    include_zero=True 时显式保留 0 元候选（zero=True），以便把“页面明确 0 元”与
+    “缺失/未知”分开；默认 False 保持旧 SKU/面板解析行为不变。
+    """
     lines = [texts] if isinstance(texts, str) else list(texts or [])
     out: list[dict[str, Any]] = []
     seen: set[tuple] = set()
@@ -131,7 +135,7 @@ def extract_price_entries(texts: list[str] | str) -> list[dict[str, Any]]:
                 cents = round(float(num) * 100)
             except ValueError:
                 continue
-            if cents <= 0:
+            if cents <= 0 and not include_zero:
                 continue
             label = m.group('label')
             tail = m.group('tail') or ''
@@ -155,6 +159,8 @@ def extract_price_entries(texts: list[str] | str) -> list[dict[str, Any]]:
                 'starting': starting,
                 'range': range_,
                 'discount_suffix': bool(re.match(r'^\s*[折%]', after)),
+                'currency': 'CNY',
+                'zero': bool(cents == 0),
             }
             key = (entry['label'], entry['cents'], entry['starting'], entry['range'])
             if key not in seen:

@@ -198,7 +198,12 @@ class TestIdentityClosedLoop(unittest.TestCase):
             res = env['runner']().run(env['cid'], 0, max_products=10, max_seconds=600,
                                       mode='l1_only')
             self.assertEqual(res['status'], 'completed_slice')
-            self.assertEqual(res['stop_code'], 'list_completed')
+            # 待核实/无 ID 不算完成：到达末页也只标 partial，不宣称全店完整
+            self.assertEqual(res['stop_code'], 'list_partial')
+            self.assertFalse(res.get('l1_complete', False))
+            self.assertEqual(res['completion']['pending_identity'], 2)
+            self.assertIn('pending_identity', res['completion']['gap_reasons'])
+            self.assertEqual(store.get_list_scan(res['scan_id'])['status'], 'partial')
             cards = store.get_list_cards(res['scan_id'])
             self.assertEqual(len(cards), 2)
             self.assertEqual(len({c['card_key'] for c in cards}), 2)
@@ -244,7 +249,11 @@ class TestIdentityClosedLoop(unittest.TestCase):
         try:
             res = env['runner']().run(env['cid'], 0, max_products=10, max_seconds=600,
                                       mode='l1_only')
-            self.assertEqual(res['stop_code'], 'list_completed')
+            # 身份冲突不算完成：末页标 partial，且冲突单列
+            self.assertEqual(res['stop_code'], 'list_partial')
+            self.assertFalse(res.get('l1_complete', False))
+            self.assertEqual(res['completion']['conflict'], 1)
+            self.assertIn('conflict', res['completion']['gap_reasons'])
             cards = store.get_list_cards(res['scan_id'])
             self.assertEqual(cards[0]['status'], 'conflict')
             products = store.list_products()
@@ -347,15 +356,19 @@ class TestIdentityClosedLoop(unittest.TestCase):
             self.assertEqual(q2['confirmed_products'], 3)
             self.assertEqual(q2['pending_verification'], 0)
 
-            # 已完成后再次运行：新扫描命中已核实卡片幂等跳过，不重复进详情/写观察
+            # 新扫描（新采样时点）必须重新进详情核对真实 item_id+卖家，禁止按旧位置静默跳过；
+            # 同店同 item_id 仍归并同一实体，但观察时点独立（新 run 新观察），不误绑定/不重复实体
             r3 = env['runner']().run(env['cid'], 0, max_products=10, max_seconds=600,
                                      mode='l1_only')
             self.assertEqual(r3['stop_code'], 'list_completed')
-            self.assertEqual(device.detail_enters, 3)
+            self.assertEqual(device.detail_enters, 6)
             self.assertEqual(len(store.list_products()), 3)
             for p in store.list_products():
-                self.assertEqual(len(store.get_product_observations(p['id'])), 1)
-            self.assertGreaterEqual(r3['counters'].get('revisit_skipped', 0), 3)
+                obs3 = store.get_product_observations(p['id'])
+                self.assertEqual(len(obs3), 2)
+                self.assertEqual(len({o['run_id'] for o in obs3}), 2)
+            self.assertEqual(r3['counters'].get('revisit_skipped', 0), 0)
+            self.assertGreaterEqual(r3['counters'].get('l1_observations', 0), 3)
 
             # resolve_card_identity 重复调用幂等：不新增实体、不改绑
             shop_row = store.get_shop(0)
@@ -415,7 +428,9 @@ class TestIdentityClosedLoop(unittest.TestCase):
         try:
             res = env['runner']().run(env['cid'], 0, max_products=5, max_seconds=600,
                                       mode='l1_only')
-            self.assertEqual(res['stop_code'], 'list_completed')
+            self.assertEqual(res['stop_code'], 'list_partial')
+            self.assertFalse(res.get('l1_complete', False))
+            self.assertEqual(res['completion']['pending_identity'], 1)
             self.assertEqual(store.get_list_cards(res['scan_id'])[0]['status'], 'pending_identity')
             prods = store.list_products()
             self.assertEqual(len(prods), 1)

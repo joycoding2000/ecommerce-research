@@ -203,6 +203,42 @@ def cmd_verify(args) -> int:
         store.close()
 
 
+def cmd_reconcile(args) -> int:
+    """离线结算陈旧 running + 用持久证据唯一恢复未关联卡片（无任何设备动作）。"""
+    store = _db(args)
+    try:
+        now = args.now or util.now_iso()
+        marked = store.mark_stale_runs(now, threshold_seconds=args.stale_seconds)
+        shop_id = None
+        if args.shop_slot is not None:
+            shop = store.get_shop(int(args.shop_slot))
+            if not shop:
+                raise ValueError(f'店铺槽位不存在：{args.shop_slot}')
+            shop_id = int(shop['id'])
+        reconciled = store.reconcile_pending_links(
+            scan_id=args.scan, shop_id=shop_id, campaign_id=args.campaign, now=now)
+        sql = 'SELECT id FROM list_scans WHERE 1=1'
+        params: list = []
+        if args.scan is not None:
+            sql += ' AND id=?'
+            params.append(int(args.scan))
+        if args.campaign is not None:
+            sql += ' AND campaign_id=?'
+            params.append(int(args.campaign))
+        if shop_id is not None:
+            sql += ' AND shop_id=?'
+            params.append(shop_id)
+        sql += ' ORDER BY id DESC LIMIT 20'
+        scans = [store.scan_completion_summary(int(row['id']))
+                 for row in store.db.execute(sql, params)]
+        print(json.dumps({'now': now, 'marked_stale_runs': marked,
+                          'reconciled': reconciled, 'scans': scans},
+                         ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='python -m research', description='M0.2-A L1/L2 核心采集 CLI（独立新库）')
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -273,6 +309,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--db', default=DEFAULT_DB)
     s.add_argument('--evidence-dir', default='')
     s.set_defaults(func=cmd_verify)
+
+    s = sub.add_parser('reconcile', help='离线结算陈旧 running 并对未关联卡片做持久证据唯一恢复（无设备动作）')
+    s.add_argument('--db', default=DEFAULT_DB)
+    s.add_argument('--scan', type=int, default=None)
+    s.add_argument('--campaign', type=int, default=None)
+    s.add_argument('--shop-slot', type=int, default=None)
+    s.add_argument('--now', default='')
+    s.add_argument('--stale-seconds', type=float, default=180.0)
+    s.set_defaults(func=cmd_reconcile)
     return p
 
 

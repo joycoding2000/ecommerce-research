@@ -423,6 +423,310 @@ def _titles_compatible(a: str, b: str) -> bool:
     return SequenceMatcher(None, na, nb).ratio() >= 0.82
 
 
+def titles_compatible(a: str, b: str) -> bool:
+    """公开的标题兼容比较（供库层恢复关联时复用同一判定）。"""
+    return _titles_compatible(a, b)
+
+
+# ---------------------------------------------------------------------------
+# 详情主价语义：主商品/主价区域关联，禁止按节点先后选主价
+# ---------------------------------------------------------------------------
+PRICE_RECOMMEND_HEADER_RE = re.compile(
+    r'猜你喜欢|为你推荐|看了又看|相似推荐|相关推荐|搭配推荐|店铺推荐|精选好物|更多好物|'
+    r'你可能还喜欢|大家都在买|热卖推荐|同款推荐|相似宝贝')
+PRICE_RECOMMEND_CONTEXT_RE = re.compile(
+    PRICE_RECOMMEND_HEADER_RE.pattern + r'|推荐位|搭配购|凑单|换购|加购|本店热销|热销榜|热卖榜|猜你')
+PRICE_ADDITIONAL_CONTEXT_RE = re.compile(
+    r'运费|服务费|安装费|定金|尾款|订金|月供|每期|分期|手续费|加购价|换购价|凑单价|'
+    r'搭配价|赠品价|附加价|配件价|延保|以旧换新|升级服务|税费')
+SALES_SCOPE_RULES = (
+    ('全网热销', 'platform_hot_label'),
+    ('热销', 'hot_sales_label'),
+    ('已售', 'sold_label'),
+    ('月销', 'monthly_sold_label'),
+    ('已卖', 'sold_label'),
+    ('销量', 'sales_label'),
+    ('人付款', 'paid_people_label'),
+)
+
+
+def sales_scope_for(raw: str) -> str:
+    """销量原文的统计口径标签；只标注口径，不换算成交/库存。"""
+    text = util.compact(raw or '')
+    for word, scope in SALES_SCOPE_RULES:
+        if word in text:
+            return scope
+    return 'unknown_label' if text else ''
+
+
+def _price_node_lines(node) -> list[str]:
+    if isinstance(node, dict):
+        vals = [node.get('raw_text'), node.get('text'), node.get('raw_desc'), node.get('desc')]
+    else:
+        vals = [getattr(node, 'raw_text', ''), getattr(node, 'text', ''),
+                getattr(node, 'raw_desc', ''), getattr(node, 'desc', '')]
+    out: list[str] = []
+    for v in vals:
+        s = str(v or '').strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _price_node_bounds(node) -> tuple[int, int, int, int] | None:
+    b = node.get('bounds') if isinstance(node, dict) else getattr(node, 'bounds', None)
+    if not b or len(b) != 4:
+        return None
+    try:
+        return tuple(int(x) for x in b)  # type: ignore[return-value]
+    except (TypeError, ValueError):
+        return None
+
+
+def _price_node_context(node, max_depth: int = 4) -> str:
+    """自身与祖先容器的文字上下文（仅用于识别推荐位/附加价区域）。"""
+    parts: list[str] = []
+    seen: set[int] = set()
+    cur = node
+    for _ in range(max_depth + 1):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        parts.extend(_price_node_lines(cur))
+        if isinstance(cur, dict):
+            break
+        cur = getattr(cur, 'parent', None)
+    return ' '.join(parts)
+
+
+def _iter_price_nodes(ui_or_nodes):
+    if ui_or_nodes is None:
+        return []
+    if isinstance(ui_or_nodes, (list, tuple)):
+        return list(ui_or_nodes)
+    nodes = getattr(ui_or_nodes, 'taobao', None)
+    return list(nodes or [])
+
+
+def _node_cy(bounds) -> float | None:
+    return None if not bounds else (bounds[1] + bounds[3]) / 2.0
+
+
+def _near_bounds_band(bounds, anchor, above: int, below: int) -> bool:
+    cy = _node_cy(bounds)
+    if cy is None or not anchor:
+        return True
+    return float(anchor[1]) - above <= cy <= float(anchor[3]) + below
+
+
+def _recommend_space_excluded(bounds, title_bounds, markers: list[tuple[tuple | None, str]],
+                              sales_bounds=None) -> bool:
+    """空间上位于主商品头部之后的推荐区：仅当推荐标题在主商品锚点之下，且候选在其下方。"""
+    if not bounds or not title_bounds:
+        return False
+    anchors = [b for b in (title_bounds, sales_bounds) if b]
+    main_bottom = max(float(b[3]) for b in anchors)
+    for mb, _text in markers:
+        if not mb:
+            continue
+        if float(mb[1]) >= main_bottom + 40 and float(bounds[1]) >= float(mb[1]) - 10:
+            return True
+    return False
+
+
+def _detail_region_markers(nodes) -> list[tuple[tuple | None, str]]:
+    markers: list[tuple[tuple | None, str]] = []
+    for node in nodes:
+        b = _price_node_bounds(node)
+        for line in _price_node_lines(node):
+            c = util.compact(line)
+            if 1 < len(c) <= 20 and PRICE_RECOMMEND_HEADER_RE.search(c):
+                markers.append((b, c))
+                break
+    return markers
+
+
+def extract_detail_price_candidates(ui_or_nodes, *, title_bounds=None,
+                                    sales_bounds=None) -> list[dict[str, Any]]:
+    """从详情 UI/白名单原始节点提取主价候选（保留候选、原文、排除原因，顺序无关）。
+
+    - 价格候选只来自主商品/主价区域；推荐位、附加价/运费/分期等按上下文/区域排除，
+      分别保留 `excluded=True` 与 `exclude_reason`，不丢弃证据；
+    - 输出按内在字段确定性排序，不依赖节点先后；
+    - 货币固定 CNY（详情页 ¥/￥），展示价不是成交价。
+    """
+    nodes = _iter_price_nodes(ui_or_nodes)
+    markers = _detail_region_markers(nodes)
+    anchors = bool(title_bounds or sales_bounds)
+    out: dict[tuple, dict[str, Any]] = {}
+    for node in nodes:
+        own_lines = _price_node_lines(node)
+        if not own_lines:
+            continue
+        bounds = _price_node_bounds(node)
+        context = _price_node_context(node)
+        combined = ' '.join(own_lines) + ' ' + context
+        for line in own_lines:
+            entries = util.extract_price_entries([line], include_zero=True)
+            for e in entries:
+                reason = ''
+                if PRICE_ADDITIONAL_CONTEXT_RE.search(combined):
+                    reason = 'additional'
+                elif PRICE_RECOMMEND_CONTEXT_RE.search(combined):
+                    reason = 'recommendation'
+                elif _recommend_space_excluded(bounds, title_bounds, markers, sales_bounds):
+                    reason = 'recommendation'
+                elif anchors and bounds:
+                    near = False
+                    if title_bounds and _near_bounds_band(bounds, title_bounds, 520, 260):
+                        near = True
+                    if sales_bounds and _near_bounds_band(bounds, sales_bounds, 320, 320):
+                        near = True
+                    if not near:
+                        reason = 'outside_main_region'
+                cand = {
+                    'label': e.get('label', ''),
+                    'price_type': e.get('price_type', ''),
+                    'cents': int(e.get('cents') or 0),
+                    'text': e.get('text', ''),
+                    'starting': bool(e.get('starting')),
+                    'range': bool(e.get('range')),
+                    'discount_suffix': bool(e.get('discount_suffix')),
+                    'currency': e.get('currency', 'CNY'),
+                    'zero': bool(e.get('zero') or int(e.get('cents') or 0) == 0),
+                    'source': 'detail_ui_excluded_region' if reason else 'detail_ui_main_region',
+                    'source_level': 'detail_ui_intent_whitelist',
+                    'excluded': bool(reason),
+                    'exclude_reason': reason,
+                    'main_candidate': False,
+                }
+                if bounds:
+                    cand['bounds'] = list(bounds)
+                key = (cand['label'], cand['price_type'], cand['cents'], cand['text'],
+                       cand['starting'], cand['range'], cand['excluded'], cand['exclude_reason'],
+                       cand['currency'], tuple(cand.get('bounds') or ()))
+                if key not in out:
+                    out[key] = cand
+    candidates = list(out.values())
+    candidates.sort(key=_price_candidate_sort_key)
+    return candidates
+
+
+def _price_candidate_sort_key(c: dict[str, Any]) -> tuple:
+    type_rank = {'pre': 0, 'discount': 1, 'normal': 2}.get(c.get('price_type', ''), 3)
+    return (1 if c.get('excluded') else 0, type_rank, int(c.get('cents') or 0),
+            str(c.get('label', '')), str(c.get('text', '')),
+            bool(c.get('starting')), bool(c.get('range')),
+            str(c.get('exclude_reason', '')), str(c.get('source', '')))
+
+
+def _pick_price_group(entries: list[dict[str, Any]], kind: str) -> dict[str, Any] | None:
+    if not entries:
+        return None
+    complete = [e for e in entries
+                if not e.get('starting') and not e.get('range')
+                and int(e.get('cents') or 0) > 0]
+    other_forms = [e for e in entries if e.get('starting') or e.get('range')]
+    values = sorted({int(e['cents']) for e in complete})
+    if complete:
+        other_values = {int(e.get('cents') or 0) for e in other_forms
+                        if int(e.get('cents') or 0) > 0}
+        if len(values) > 1:
+            return {'cents': None, 'label': '', 'status': 'conflict',
+                    'reason': f'multiple_distinct_{kind}_candidates',
+                    'conflict': True, 'candidate_values': values}
+        if other_values and other_values != set(values):
+            return {'cents': None, 'label': '', 'status': 'conflict',
+                    'reason': 'mixed_price_forms_conflict',
+                    'conflict': True,
+                    'candidate_values': sorted(set(values) | other_values)}
+        order = util.DISCOUNT_LABELS if kind == 'discount' else util.NORMAL_LABELS
+
+        def _label_pref(e: dict[str, Any]):
+            lab = str(e.get('label', ''))
+            idx = order.index(lab) if lab in order else len(order)
+            return (idx, lab, str(e.get('text', '')))
+
+        best = min(complete, key=_label_pref)
+        return {'cents': int(best['cents']), 'label': str(best['label']),
+                'status': 'ok', 'reason': f'unique_{kind}_candidate',
+                'conflict': False, 'candidate_values': values}
+    if other_forms:
+        ranged = [e for e in other_forms if e.get('range')]
+        starting = [e for e in other_forms if e.get('starting')]
+        if ranged:
+            return {'cents': None, 'label': '', 'status': 'range',
+                    'reason': f'range_{kind}_candidate', 'conflict': False,
+                    'candidate_values': sorted({int(e.get('cents') or 0) for e in other_forms})}
+        if starting:
+            return {'cents': None, 'label': '', 'status': 'starting',
+                    'reason': f'starting_{kind}_candidate', 'conflict': False,
+                    'candidate_values': sorted({int(e.get('cents') or 0) for e in other_forms})}
+    return None
+
+
+def select_detail_display_price(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    """确定性主价选择：冲突/未知/0/起价/区间分开表示，保留候选与原因。"""
+    main = [c for c in candidates if not c.get('excluded')]
+    discounts = [c for c in main if c.get('price_type') == 'discount']
+    normals = [c for c in main if c.get('price_type') == 'normal']
+    pre = [c for c in main if c.get('price_type') == 'pre']
+    picked = _pick_price_group(discounts, 'discount')
+    if picked is None:
+        picked = _pick_price_group(normals, 'normal')
+    if picked is not None:
+        return picked
+    zeros = [c for c in main
+             if c.get('price_type') in ('discount', 'normal') and int(c.get('cents') or 0) == 0]
+    if zeros:
+        zero_best = min(zeros, key=lambda e: (str(e.get('label', '')), str(e.get('text', ''))))
+        return {'cents': 0, 'label': str(zero_best.get('label', '')), 'status': 'zero',
+                'reason': 'explicit_zero_price', 'conflict': False,
+                'candidate_values': [0]}
+    if pre:
+        return {'cents': None, 'label': '', 'status': 'unknown',
+                'reason': 'pre_price_only', 'conflict': False,
+                'candidate_values': sorted({int(c.get('cents') or 0) for c in pre})}
+    reason = 'only_excluded_candidates' if candidates and not main else 'no_main_price_candidate'
+    return {'cents': None, 'label': '', 'status': 'unknown', 'reason': reason,
+            'conflict': False, 'candidate_values': []}
+
+
+def extract_main_sales(ui_or_nodes, *, title_bounds=None,
+                       sales_raw_hint: str = '') -> tuple[str, str, tuple | None, list[str]]:
+    """主商品区域的销量原文与口径（保留原文，不换算成交/库存，不按节点先后选择）。"""
+    nodes = _iter_price_nodes(ui_or_nodes)
+    markers = _detail_region_markers(nodes)
+    found: dict[str, tuple[str, tuple | None]] = {}
+    for node in nodes:
+        own_lines = _price_node_lines(node)
+        if not own_lines:
+            continue
+        bounds = _price_node_bounds(node)
+        context = _price_node_context(node)
+        combined = ' '.join(own_lines) + ' ' + context
+        if PRICE_RECOMMEND_CONTEXT_RE.search(combined) or PRICE_ADDITIONAL_CONTEXT_RE.search(combined):
+            continue
+        if _recommend_space_excluded(bounds, title_bounds, markers):
+            continue
+        if title_bounds and bounds and not _near_bounds_band(bounds, title_bounds, 520, 260):
+            continue
+        for line in own_lines:
+            m = REAL_SALES_RE.search(util.nfkc(line))
+            if m:
+                raw = m.group(0).strip()[:80]
+                if raw and raw not in found:
+                    found[raw] = (raw, bounds)
+    if found:
+        # 多个候选时优先包含明确“已售/全网热销”等口径的确定性排序；不按节点先后
+        ordered = sorted(found.values(), key=lambda x: (x[0], tuple(x[1] or ())))
+        raw, bounds = ordered[0]
+        return raw, sales_scope_for(raw), bounds, [x[0] for x in ordered]
+    if sales_raw_hint:
+        return sales_raw_hint, sales_scope_for(sales_raw_hint), None, [sales_raw_hint]
+    return '', '', None, []
+
+
 def collect_detail_evidence(ui, intent: dict, card: dict | None, shop: dict) -> dict[str, Any]:
     """白名单收集详情页原始节点文本与 Intent 参数（解析前调用、不含整页/账号信息）。"""
     title_nodes: list[dict] = []
@@ -602,14 +906,50 @@ def parse_detail(ui, intent: dict, card: dict | None, shop: dict, *, direct: boo
     if brand_state == 'unknown' and list_brand_state != 'unknown':
         brand_state, brand_evidence = list_brand_state, list_ev
 
-    prices = util.extract_price_entries(lines)
-    display = util.candidate_main_price(prices)
-    sales_raw = ''
+    sales_hint = ''
     for line in lines:
         m = REAL_SALES_RE.search(util.nfkc(line))
         if m:
-            sales_raw = m.group(0).strip()[:80]
+            sales_hint = m.group(0).strip()[:80]
             break
+    sales_raw, sales_scope, sales_bounds, sales_candidates = extract_main_sales(
+        ui, title_bounds=title_bounds, sales_raw_hint=sales_hint)
+    prices = extract_detail_price_candidates(
+        ui, title_bounds=title_bounds, sales_bounds=sales_bounds)
+    if not prices and lines:
+        # 兼容仅提供 words()、无 UI 节点对象的旧式解析桩：仍保留候选与排除信息
+        for line in lines:
+            for e in util.extract_price_entries([line], include_zero=True):
+                prices.append({
+                    'label': e.get('label', ''), 'price_type': e.get('price_type', ''),
+                    'cents': int(e.get('cents') or 0), 'text': e.get('text', line),
+                    'starting': bool(e.get('starting')), 'range': bool(e.get('range')),
+                    'discount_suffix': bool(e.get('discount_suffix')),
+                    'currency': 'CNY', 'zero': bool(int(e.get('cents') or 0) == 0),
+                    'source': 'detail_ui_main_region',
+                    'source_level': 'detail_ui_intent_whitelist',
+                    'excluded': False, 'exclude_reason': '', 'main_candidate': False,
+                })
+        prices.sort(key=_price_candidate_sort_key)
+    display = select_detail_display_price(prices)
+    if display.get('status') == 'ok':
+        for c in prices:
+            if (not c.get('excluded') and c.get('label') == display.get('label')
+                    and int(c.get('cents') or 0) == int(display.get('cents') or 0)
+                    and not c.get('starting') and not c.get('range')
+                    and c.get('price_type') in ('discount', 'normal')):
+                c['main_candidate'] = True
+    elif display.get('status') in ('starting', 'range'):
+        for c in prices:
+            if (not c.get('excluded') and c.get('price_type') in ('discount', 'normal')
+                    and (c.get('starting') or c.get('range'))
+                    and int(c.get('cents') or 0) in set(display.get('candidate_values') or [])):
+                c['main_candidate'] = True
+    elif display.get('status') == 'zero':
+        for c in prices:
+            if (not c.get('excluded') and c.get('price_type') in ('discount', 'normal')
+                    and int(c.get('cents') or 0) == 0):
+                c['main_candidate'] = True
     review_entry = ''
     for line in lines:
         c = util.compact(line)
@@ -699,11 +1039,24 @@ def parse_detail(ui, intent: dict, card: dict | None, shop: dict, *, direct: boo
         'title_matches_list': title_matches_list,
         'title_bounds': title_bounds,
         'prices': prices,
-        'display_price_cents': display['cents'] if display else None,
-        'display_price_label': display['label'] if display else None,
+        'display_price_cents': display.get('cents'),
+        'display_price_label': display.get('label') or '',
+        'display_price_status': display.get('status', 'unknown'),
+        'display_price_reason': display.get('reason', ''),
+        'display_price_conflict': bool(display.get('conflict')),
+        'display_price_currency': 'CNY',
+        'display_price_source': 'detail_ui_main_region',
+        'price_scope': 'l1_detail_display_price_only',
+        'quantity_spec_scope': 'L2',
+        'intent_price_raw': str(intent.get('price') or '')[:60],
+        'intent_price_role': 'auxiliary_only',
         'sales_raw': sales_raw,
+        'sales_scope': sales_scope,
+        'sales_candidates': sales_candidates,
+        'sales_source': 'detail_ui_main_region',
         'review_entry_raw': review_entry,
         'discounts': discounts,
+        'price_conditions': discounts,
         'attributes': attributes,
         'article_no': article_no,
         'sku_hint': '；'.join(sku_hints[:4]),

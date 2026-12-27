@@ -678,7 +678,7 @@ class Store:
     def get_resumable_scan(self, shop_id: int) -> dict | None:
         row = self.db.execute(
             '''SELECT * FROM list_scans WHERE shop_id=? AND status IN
-               ('in_progress','paused_no_progress','paused_owner','blocked_verify','interrupted')
+               ('in_progress','partial','paused_no_progress','paused_owner','blocked_verify','interrupted')
                ORDER BY id DESC LIMIT 1''', (shop_id,)).fetchone()
         return dict(row) if row else None
 
@@ -781,10 +781,16 @@ class Store:
     def update_card_resolution(self, card_id: int, status: str, *, product_id: int | None = None,
                                note: str = '', now: str | None = None) -> None:
         with self.db:
-            self.db.execute(
-                '''UPDATE list_cards SET status=?, product_id=COALESCE(?, product_id),
-                   resolution_note=?, updated_at=? WHERE id=?''',
-                (status, product_id, note[:300], now or util.now_iso(), card_id))
+            self._update_card_resolution_in_tx(card_id, status, product_id=product_id,
+                                               note=note, now=now)
+
+    def _update_card_resolution_in_tx(self, card_id: int, status: str, *,
+                                      product_id: int | None = None, note: str = '',
+                                      now: str | None = None) -> None:
+        self.db.execute(
+            '''UPDATE list_cards SET status=?, product_id=COALESCE(?, product_id),
+               resolution_note=?, updated_at=? WHERE id=?''',
+            (status, product_id, note[:300], now or util.now_iso(), card_id))
 
     def get_list_screens(self, scan_id: int) -> list[dict]:
         return [dict(r) for r in self.db.execute(
@@ -831,9 +837,23 @@ class Store:
         - verified 必须同时具备真实数字 item_id（5–24 位）与店铺 seller_id 一致；
         - 仅 verified 可并入 (shop_id, item_id) 唯一商品实体；其余状态只更新卡片队列，
           不创建/合并商品实体（无 ID 弱卡/冲突卡不计入已确认唯一商品）；
-        - 同一 card_id 重复解析为同一商品幂等返回；解析为不同商品/跨店/卖家不一致抛
-          CardIdentityError，绝不静默改绑。
+        - 同一 card_id 重复解析为同一商品幂等返回；已绑定已确证商品不得改绑/降级；
+          旧扫描遗留的未确证临时绑定允许在真实身份确证后升级为已确证实体；
+        - 解析为不同商品/跨店/卖家不一致抛 CardIdentityError，绝不静默改绑。
         """
+        with self.db:
+            return self._resolve_card_identity_in_tx(
+                card_id, shop_id=shop_id, item_id=item_id, seller_id=seller_id,
+                identity_status=identity_status, brand_state=brand_state,
+                title_display=title_display, title_source=title_source,
+                title_quality=title_quality, card_status=card_status, notes=notes, now=now)
+
+    def _resolve_card_identity_in_tx(self, card_id: int, *, shop_id: int, item_id: str = '',
+                                     seller_id: str = '', identity_status: str = 'verified',
+                                     brand_state: str = 'unknown', title_display: str = '',
+                                     title_source: str = '', title_quality: str = '',
+                                     card_status: str = '', notes: str = '',
+                                     now: str | None = None) -> dict[str, Any]:
         ts = now or util.now_iso()
         card = self.get_card_with_scan(card_id)
         if not card:
@@ -846,18 +866,20 @@ class Store:
             raise ValueError(f'店铺不存在：{shop_id}')
         item_id = (item_id or '').strip()
         seller_id = (seller_id or '').strip()
+        bound_id = int(card['product_id']) if card.get('product_id') else None
+        bound_row = self.get_product(bound_id) if bound_id is not None else None
+        bound_verified = bool(bound_row and bound_row.get('identity_status') == 'verified'
+                              and bound_row.get('item_id'))
         if identity_status != 'verified':
             status = card_status or (
                 'conflict' if identity_status == 'conflict' else
                 'other_brand' if identity_status == 'other_brand' else
                 'pending_identity')
             note = (notes or f'未确证身份（{identity_status}），不合并商品实体').strip()
-            if card.get('product_id'):
-                bound_row = self.get_product(int(card['product_id']))
-                if bound_row and bound_row.get('identity_status') == 'verified':
-                    raise CardIdentityError(
-                        f'已绑定已确证商品的卡片不得改回未验证状态：card={card_id}')
-            self.update_card_resolution(card_id, status, note=note, now=ts)
+            if bound_verified:
+                raise CardIdentityError(
+                    f'已绑定已确证商品的卡片不得改回未验证状态：card={card_id}')
+            self._update_card_resolution_in_tx(card_id, status, note=note, now=ts)
             return {'card_id': card_id, 'status': status,
                     'product_id': card.get('product_id'),
                     'created': False, 'idempotent': True, 'identity_status': identity_status}
@@ -870,27 +892,133 @@ class Store:
             raise CardIdentityError(
                 f"卖家 ID 与店铺不一致，拒绝归属/合并：shop={configured_seller} detail={seller_id}")
         existing_product = self.get_product_by_item(int(shop_id), item_id)
-        bound_id = int(card['product_id']) if card.get('product_id') else None
         status = card_status or 'l1_complete'
-        if bound_id is not None:
+        if bound_id is not None and bound_verified:
             if existing_product and int(existing_product['id']) == bound_id:
                 if card.get('status') != status:
-                    self.update_card_resolution(card_id, status, product_id=bound_id,
-                                                note=notes or '身份闭环幂等重放', now=ts)
+                    self._update_card_resolution_in_tx(
+                        card_id, status, product_id=bound_id,
+                        note=notes or '身份闭环幂等重放', now=ts)
                 return {'card_id': card_id, 'status': status, 'product_id': bound_id,
                         'created': False, 'idempotent': True, 'identity_status': 'verified'}
             raise CardIdentityError(
                 f'同一卡片已绑定其它商品，拒绝改绑：card={card_id} bound={bound_id} new={item_id}')
         # 同店同 item_id 已存在则复用（同 ID 标题改变/重复观测归并到同一实体）
-        product_id = self.upsert_product(
+        product_id = self._upsert_product_in_tx(
             int(shop_id), item_id=item_id, identity_status='verified', brand_state=brand_state,
             seller_id=seller_id, title_display=title_display, title_source=title_source,
             title_quality=title_quality, notes=notes, now=ts)
-        self.update_card_resolution(card_id, status, product_id=product_id,
-                                    note=notes or '真实 item_id + 店铺 seller_id 已确证', now=ts)
+        self._update_card_resolution_in_tx(
+            card_id, status, product_id=product_id,
+            note=notes or '真实 item_id + 店铺 seller_id 已确证', now=ts)
         return {'card_id': card_id, 'status': status, 'product_id': product_id,
                 'created': existing_product is None, 'idempotent': False,
                 'identity_status': 'verified'}
+
+    def commit_card_l1(self, card_id: int, *, shop_id: int, identity_status: str,
+                       brand_state: str = 'unknown', seller_id: str = '', item_id: str = '',
+                       temp_key: str = '', title_display: str = '', title_source: str = '',
+                       title_quality: str = '', card_status: str = '', notes: str = '',
+                       now: str | None = None, observation: dict[str, Any] | None = None,
+                       observation_kind: str = 'l1_initial') -> dict[str, Any]:
+        """单事务提交「卡片归属 + 商品实体 + L1 观察」一致边界。
+
+        - verified 走 `_resolve_card_identity_in_tx` 同一套校验（真实数字 item_id + 店铺 seller_id、
+          拒绝跨店/卖家不一致/已确证改绑）；
+        - pending/conflict/other_brand 使用本卡观测级临时实体（temp_key 必含 scan/card 上下文），
+          不并入已确证历史；旧临时绑定的卡片在真实身份确证后可升级绑定；
+        - observation 与卡/实体在同一 SQLite 事务中提交；同一 run 内同商品已有观察则不重复写入；
+          card_id<=0 用于定向商品（无列表卡），不做卡片更新。
+        """
+        ts = now or util.now_iso()
+        with self.db:
+            obs = dict(observation or {})
+            run_id = obs.get('run_id')
+            campaign_id = obs.get('campaign_id')
+            if card_id and card_id > 0:
+                if identity_status == 'verified':
+                    res = self._resolve_card_identity_in_tx(
+                        card_id, shop_id=shop_id, item_id=item_id, seller_id=seller_id,
+                        identity_status='verified', brand_state=brand_state,
+                        title_display=title_display, title_source=title_source,
+                        title_quality=title_quality,
+                        card_status=card_status or 'l1_complete', notes=notes, now=ts)
+                else:
+                    card = self.get_card_with_scan(card_id)
+                    if not card:
+                        raise ValueError(f'列表卡不存在：{card_id}')
+                    if int(card['scan_shop_id']) != int(shop_id):
+                        raise CardIdentityError(
+                            f"跨店卡片归属被拒绝：card={card_id} scan_shop_id={card['scan_shop_id']} shop_id={shop_id}")
+                    for_check = self._resolve_card_identity_in_tx(
+                        card_id, shop_id=shop_id, identity_status=identity_status,
+                        brand_state=brand_state, card_status=card_status, notes=notes, now=ts)
+                    status = for_check['status']
+                    product_id = self._upsert_product_in_tx(
+                        int(shop_id), item_id=None, temp_key=temp_key or f'unresolved:card:{card_id}',
+                        identity_status=identity_status, brand_state=brand_state,
+                        seller_id=seller_id, title_display=title_display,
+                        title_source=title_source, title_quality=title_quality,
+                        notes=notes, now=ts)
+                    self._update_card_resolution_in_tx(
+                        card_id, status, product_id=product_id, note=notes or f'未确证身份（{identity_status}）', now=ts)
+                    res = {'card_id': card_id, 'status': status, 'product_id': product_id,
+                           'created': False, 'idempotent': False,
+                           'identity_status': identity_status}
+                product_id = int(res['product_id'])
+            else:
+                if identity_status == 'verified':
+                    existing = self.get_product_by_item(int(shop_id), item_id)
+                    product_id = self._upsert_product_in_tx(
+                        int(shop_id), item_id=item_id, identity_status='verified',
+                        brand_state=brand_state, seller_id=seller_id,
+                        title_display=title_display, title_source=title_source,
+                        title_quality=title_quality, notes=notes, now=ts)
+                    res = {'card_id': 0, 'status': card_status or 'l1_complete',
+                           'product_id': product_id, 'created': existing is None,
+                           'idempotent': False,
+                           'identity_status': 'verified'}
+                else:
+                    product_id = self._upsert_product_in_tx(
+                        int(shop_id), item_id=None, temp_key=temp_key or 'unresolved:direct',
+                        identity_status=identity_status, brand_state=brand_state,
+                        seller_id=seller_id, title_display=title_display,
+                        title_source=title_source, title_quality=title_quality,
+                        notes=notes, now=ts)
+                    res = {'card_id': 0, 'status': card_status or identity_status,
+                           'product_id': product_id, 'created': False, 'idempotent': False,
+                           'identity_status': identity_status}
+                product_id = int(product_id)
+            existing_obs = None
+            if run_id is not None:
+                existing_obs = self.db.execute(
+                    'SELECT id FROM product_observations WHERE product_id=? AND run_id=? ORDER BY id LIMIT 1',
+                    (product_id, int(run_id))).fetchone()
+            obs_id = None
+            inserted = False
+            if obs and existing_obs is None:
+                obs_id = self._record_product_observation_in_tx(
+                    product_id=product_id,
+                    campaign_id=int(campaign_id),
+                    run_id=int(run_id),
+                    identity_status=str(obs.pop('identity_status', identity_status)),
+                    brand_state=str(obs.pop('brand_state', brand_state)),
+                    fields=obs.pop('fields', {}) or {},
+                    evidence_id=int(obs.pop('evidence_id')),
+                    observation_kind=str(obs.pop('observation_kind', observation_kind)),
+                    fields_requested=obs.pop('fields_requested', ()) or (),
+                    fields_unknown=obs.pop('fields_unknown', ()) or (),
+                    source_level=str(obs.pop('source_level', 'detail_ui_intent_whitelist')),
+                    unit_wall_ms=obs.pop('unit_wall_ms', None),
+                    notes=str(obs.pop('notes', '') or ''),
+                    observed_at=obs.pop('observed_at', None),
+                )
+                inserted = True
+            res = dict(res)
+            res.update({'product_id': product_id, 'observation_id': obs_id,
+                        'observation_inserted': inserted,
+                        'observation_skipped_duplicate_run': bool(obs and existing_obs is not None)})
+            return res
 
     def verification_queue_summary(self, *, scan_id: int | None = None,
                                    campaign_id: int | None = None,
@@ -938,49 +1066,297 @@ class Store:
                 'note': 'listed_only/pending/pending_identity 为待核实观测，不计入已确认唯一商品；'
                         '无可靠末页时分母未知，不猜覆盖率'}
 
+    def scan_completion_summary(self, scan_id: int, *, end_marker: bool | None = None) -> dict[str, Any]:
+        """分离末页已见、已确认关联、待核实/冲突/失败/未识别/核心字段缺失；缺口不称完整。"""
+        scan = self.get_list_scan(scan_id)
+        if not scan:
+            raise ValueError(f'列表扫描不存在：{scan_id}')
+        end_seen = bool(scan.get('end_marker')) if end_marker is None else bool(end_marker)
+        by_status = {r['status']: int(r['n']) for r in self.db.execute(
+            'SELECT status, COUNT(*) AS n FROM list_cards WHERE scan_id=? GROUP BY status', (scan_id,))}
+        cards_total = sum(by_status.values())
+        pending = by_status.get('pending', 0)
+        listed_only = by_status.get('listed_only', 0)
+        pending_identity = by_status.get('pending_identity', 0)
+        conflict = by_status.get('conflict', 0)
+        failed = by_status.get('failed_detail', 0)
+        other_brand = by_status.get('other_brand', 0)
+        if end_seen and by_status.get('listed_only', 0) and cards_total == listed_only:
+            # 仅列表铺底模式（l1_list）：未进详情，不冒充已确认；由调用方决定口径
+            confirmed_cards = 0
+        verified_rows = [dict(r) for r in self.db.execute(
+            '''SELECT lc.id AS card_id, p.id AS product_id, p.item_id, p.title_display
+               FROM list_cards lc JOIN products p ON p.id=lc.product_id
+               WHERE lc.scan_id=? AND p.identity_status='verified'
+                 AND p.item_id IS NOT NULL AND p.item_id<>'' ORDER BY lc.id''', (scan_id,))]
+        confirmed_cards = len(verified_rows)
+        confirmed_products = len({int(r['product_id']) for r in verified_rows})
+        core_missing_fields: dict[str, int] = {}
+        core_missing_cards = 0
+        for row in verified_rows:
+            obs = self.db.execute(
+                '''SELECT * FROM product_observations WHERE product_id=? AND campaign_id=?
+                   ORDER BY id DESC LIMIT 1''', (int(row['product_id']), int(scan['campaign_id']))).fetchone()
+            missing: list[str] = []
+            if obs is None:
+                missing = ['observation', 'title_full', 'display_price', 'sales_raw']
+            else:
+                if not (obs['title_full'] or '').strip():
+                    missing.append('title_full')
+                price_cents = obs['display_price_cents']
+                if price_cents is None or int(price_cents) <= 0:
+                    missing.append('display_price')
+                if not (obs['sales_raw'] or '').strip():
+                    missing.append('sales_raw')
+            if missing:
+                core_missing_cards += 1
+                for name in missing:
+                    core_missing_fields[name] = core_missing_fields.get(name, 0) + 1
+        unrecognized = int(scan.get('unrecognized') or 0)
+        unresolved = pending + listed_only + pending_identity + conflict + failed
+        gap_reasons: list[str] = []
+        if not end_seen:
+            gap_reasons.append('end_marker_not_seen')
+        if pending:
+            gap_reasons.append('pending_cards')
+        if listed_only:
+            gap_reasons.append('listed_only_cards')
+        if pending_identity:
+            gap_reasons.append('pending_identity')
+        if conflict:
+            gap_reasons.append('conflict')
+        if failed:
+            gap_reasons.append('failed_detail')
+        if unrecognized:
+            gap_reasons.append('unrecognized_cards')
+        if core_missing_cards:
+            gap_reasons.append('core_fields_missing')
+        ready = bool(end_seen and not gap_reasons)
+        complete = bool(ready and str(scan.get('status') or '') == 'complete')
+        return {
+            'scan_id': scan_id, 'scan_status': scan.get('status', ''),
+            'end_marker_seen': end_seen,
+            'ready_to_complete': ready,
+            'cards_total': cards_total,
+            'cards_pending': pending,
+            'cards_listed_only': listed_only,
+            'cards_confirmed_linked': confirmed_cards,
+            'confirmed_products': confirmed_products,
+            'pending_verification': pending + listed_only + pending_identity,
+            'pending_identity': pending_identity,
+            'conflict': conflict, 'failed': failed, 'other_brand': other_brand,
+            'cards_linked_unverified': max(0, sum(
+                1 for _r in self.db.execute(
+                    '''SELECT lc.id FROM list_cards lc LEFT JOIN products p ON p.id=lc.product_id
+                       WHERE lc.scan_id=? AND lc.product_id IS NOT NULL
+                         AND (p.identity_status IS NULL OR p.identity_status<>'verified')''',
+                    (scan_id,)))),
+            'unrecognized': unrecognized,
+            'core_fields_missing': core_missing_cards,
+            'core_fields_missing_fields': core_missing_fields,
+            'unresolved_cards': unresolved,
+            'gap_reasons': gap_reasons,
+            'complete': complete,
+            'note': '待核实/冲突/失败/未识别/核心字段缺失均不算完成；未见可靠末页时分母未知，不猜覆盖率',
+        }
+
+    def find_same_scan_verified_link(self, scan_id: int, card_key: str) -> dict[str, Any] | None:
+        """仅同扫描同 card_key 的已确证关联（供可信锚点原地续扫复用，绝不跨扫描）。"""
+        rows = self.db.execute(
+            '''SELECT lc.id AS card_id, lc.status AS card_status, lc.product_id,
+                      p.identity_status, p.item_id, p.l2_status,
+                      EXISTS(SELECT 1 FROM product_observations o
+                             WHERE o.product_id=p.id AND o.run_id=ls.run_id) AS observation_in_run,
+                      EXISTS(SELECT 1 FROM product_observations o WHERE o.product_id=p.id) AS observation_exists
+               FROM list_cards lc JOIN list_scans ls ON ls.id=lc.scan_id
+               JOIN products p ON p.id=lc.product_id
+               WHERE lc.scan_id=? AND lc.card_key=? AND lc.product_id IS NOT NULL''',
+            (int(scan_id), card_key)).fetchall()
+        return dict(rows[0]) if len(rows) == 1 else None
+
+    def reconcile_pending_links(self, *, scan_id: int | None = None, shop_id: int | None = None,
+                                campaign_id: int | None = None,
+                                now: str | None = None) -> dict[str, Any]:
+        """离线恢复：用持久详情白名单证据把“观察/实体已确证但卡片未关联”的卡唯一匹配闭环。
+
+        只做唯一证据匹配（item_id + seller_id + 时间不早于卡片 + 标题兼容）；歧义或无证据
+        一律不绑定；绝不新增 product_observations（不重复观察），不跨店。
+        """
+        from . import parsing
+        ts = now or util.now_iso()
+        sql = 'SELECT * FROM list_scans WHERE 1=1'
+        args: list[Any] = []
+        if scan_id is not None:
+            sql += ' AND id=?'
+            args.append(int(scan_id))
+        if shop_id is not None:
+            sql += ' AND shop_id=?'
+            args.append(int(shop_id))
+        if campaign_id is not None:
+            sql += ' AND campaign_id=?'
+            args.append(int(campaign_id))
+        sql += ' ORDER BY id'
+        linked: list[dict[str, Any]] = []
+        ambiguous: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        with self.db:
+            scans = [dict(r) for r in self.db.execute(sql, args)]
+            for scan in scans:
+                cards = [dict(r) for r in self.db.execute(
+                    '''SELECT * FROM list_cards WHERE scan_id=?
+                       AND (status IN ('pending','pending_identity','failed_detail') OR product_id IS NULL)
+                       ORDER BY id''', (int(scan['id']),))]
+                for card in cards:
+                    if not card.get('product_id'):
+                        continue
+                    p = self.get_product(int(card['product_id']))
+                    if (p and p.get('identity_status') == 'verified' and p.get('item_id')
+                            and card['status'] not in ('l1_complete', 'completed', 'l2_partial')):
+                        has_obs = self.db.execute(
+                            'SELECT 1 FROM product_observations WHERE product_id=? AND campaign_id=? LIMIT 1',
+                            (int(p['id']), int(scan['campaign_id']))).fetchone()
+                        if has_obs:
+                            self._update_card_resolution_in_tx(
+                                int(card['id']), 'l1_complete', product_id=int(p['id']),
+                                note='reconcile: 已绑定确证商品且观察存在，幂等关闭卡片', now=ts)
+                            linked.append({'scan_id': int(scan['id']), 'card_id': int(card['id']),
+                                           'product_id': int(p['id']), 'item_id': p['item_id'],
+                                           'evidence_id': None, 'note': 'closed_existing_verified_link'})
+                unlinked = [c for c in cards
+                            if not c.get('product_id') and c.get('status') in ('pending', 'pending_identity')]
+                if not unlinked:
+                    continue
+                prods = [dict(r) for r in self.db.execute(
+                    '''SELECT p.* FROM products p WHERE p.shop_id=? AND p.identity_status='verified'
+                       AND p.item_id IS NOT NULL AND p.item_id<>''
+                       AND EXISTS(SELECT 1 FROM product_observations o
+                                  WHERE o.product_id=p.id AND o.campaign_id=?) ORDER BY p.id''',
+                    (int(scan['shop_id']), int(scan['campaign_id'])))]
+                evs: list[dict[str, Any]] = []
+                for r in self.db.execute(
+                        '''SELECT id, run_id, collected_at, payload_json FROM raw_evidence
+                           WHERE campaign_id=? AND shop_id=? AND kind='detail_xml_whitelist'
+                           ORDER BY id''', (int(scan['campaign_id']), int(scan['shop_id']))):
+                    try:
+                        payload = json.loads(r['payload_json'] or '{}')
+                    except (TypeError, ValueError):
+                        continue
+                    iw = payload.get('intent_whitelist') or {}
+                    evs.append({
+                        'id': int(r['id']), 'run_id': r['run_id'],
+                        'collected_at': str(r['collected_at'] or ''),
+                        'item_id': str(iw.get('item_id') or ''),
+                        'seller_id': str(iw.get('seller_id') or ''),
+                        'title': str(iw.get('title_decoded_once') or iw.get('title') or ''),
+                    })
+                shop = self.get_shop_by_id(int(scan['shop_id'])) or {}
+                configured_seller = str(shop.get('seller_id') or '').strip()
+                linked_prod_ids = {int(r['product_id']) for r in self.db.execute(
+                    'SELECT product_id FROM list_cards WHERE scan_id=? AND product_id IS NOT NULL',
+                    (int(scan['id']),))}
+                raw_matches: dict[int, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+                for card in unlinked:
+                    cands: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                    for p in prods:
+                        if int(p['id']) in linked_prod_ids:
+                            continue
+                        for ev in evs:
+                            if ev['item_id'] != str(p['item_id']):
+                                continue
+                            if not configured_seller or ev['seller_id'] != configured_seller:
+                                continue
+                            if (ev['collected_at'] and card.get('created_at')
+                                    and ev['collected_at'] < str(card['created_at'])):
+                                continue
+                            if not parsing.titles_compatible(card.get('title_raw', ''),
+                                                             ev['title'] or p.get('title_display', '')):
+                                continue
+                            cands.append((p, ev))
+                            break
+                    raw_matches[int(card['id'])] = cands
+                product_match_counts: dict[int, int] = {}
+                for cands in raw_matches.values():
+                    for p, _ev in cands:
+                        product_match_counts[int(p['id'])] = product_match_counts.get(int(p['id']), 0) + 1
+                for card in unlinked:
+                    cands = raw_matches.get(int(card['id'])) or []
+                    if len(cands) == 1 and product_match_counts.get(int(cands[0][0]['id']), 0) == 1:
+                        p, ev = cands[0]
+                        self._update_card_resolution_in_tx(
+                            int(card['id']), 'l1_complete', product_id=int(p['id']),
+                            note=(f"reconcile: 由持久详情证据 evidence={ev['id']} 唯一匹配恢复关联；"
+                                  '未重复观察、未跨店'), now=ts)
+                        linked_prod_ids.add(int(p['id']))
+                        linked.append({'scan_id': int(scan['id']), 'card_id': int(card['id']),
+                                       'product_id': int(p['id']), 'item_id': p['item_id'],
+                                       'evidence_id': ev['id'],
+                                       'note': 'recovered_link_no_reobservation'})
+                    elif len(cands) > 1 or (len(cands) == 1 and product_match_counts.get(
+                            int(cands[0][0]['id']), 0) > 1):
+                        ambiguous.append({'scan_id': int(scan['id']), 'card_id': int(card['id']),
+                                          'candidate_product_ids': [int(p['id']) for p, _e in cands],
+                                          'reason': 'ambiguous_match'})
+                    else:
+                        skipped.append({'scan_id': int(scan['id']), 'card_id': int(card['id']),
+                                        'reason': 'no_unique_evidence_match'})
+        return {'linked': linked, 'ambiguous': ambiguous, 'skipped': skipped,
+                'linked_count': len(linked), 'ambiguous_count': len(ambiguous)}
+
     # ------------------------------------------------------------------ 商品/观察
     def upsert_product(self, shop_id: int, *, item_id: str | None, temp_key: str = '',
                        identity_status: str, brand_state: str, seller_id: str = '',
                        title_display: str = '', title_source: str = '',
                        title_quality: str = '', notes: str = '',
                        now: str | None = None) -> int:
+        with self.db:
+            return self._upsert_product_in_tx(
+                shop_id, item_id=item_id, temp_key=temp_key,
+                identity_status=identity_status, brand_state=brand_state,
+                seller_id=seller_id, title_display=title_display,
+                title_source=title_source, title_quality=title_quality,
+                notes=notes, now=now)
+
+    def _upsert_product_in_tx(self, shop_id: int, *, item_id: str | None, temp_key: str = '',
+                              identity_status: str, brand_state: str, seller_id: str = '',
+                              title_display: str = '', title_source: str = '',
+                              title_quality: str = '', notes: str = '',
+                              now: str | None = None) -> int:
         ts = now or util.now_iso()
         item_id = (item_id or '').strip() or None
-        with self.db:
-            if item_id:
-                row = self.db.execute(
-                    'SELECT * FROM products WHERE shop_id=? AND item_id=?', (shop_id, item_id)).fetchone()
-            else:
-                row = self.db.execute(
-                    'SELECT * FROM products WHERE shop_id=? AND item_id IS NULL AND temp_key=?',
-                    (shop_id, temp_key)).fetchone() if temp_key else None
-            if row is None:
-                cur = self.db.execute(
-                    '''INSERT INTO products(shop_id, item_id, temp_key, identity_status, brand_state,
-                       seller_id, title_display, title_source, title_quality, first_seen_at,
-                       last_seen_at, notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
-                    (shop_id, item_id, temp_key, identity_status, brand_state, seller_id,
-                     title_display, title_source, title_quality, ts, ts, notes))
-                return int(cur.lastrowid)
-            old = dict(row)
-            merged_identity = self._merge_identity(old['identity_status'], identity_status)
-            # 标题只在有完整详情标题时更新，绝不用列表截断标题覆盖
-            new_title = old['title_display']
-            new_title_source = old['title_source']
-            new_title_quality = old['title_quality']
-            if title_display and (title_source in ('intent_title', 'ui_title')
-                                  or not old['title_display']):
-                new_title = title_display
-                new_title_source = title_source
-                new_title_quality = title_quality
-            self.db.execute(
-                '''UPDATE products SET identity_status=?, brand_state=?, seller_id=?,
-                   title_display=?, title_source=?, title_quality=?, last_seen_at=?,
-                   notes=CASE WHEN ?<>'' THEN ? ELSE notes END WHERE id=?''',
-                (merged_identity, brand_state or old['brand_state'],
-                 seller_id or old['seller_id'], new_title, new_title_source, new_title_quality,
-                 ts, notes, notes[:500], old['id']))
-            return int(old['id'])
+        if item_id:
+            row = self.db.execute(
+                'SELECT * FROM products WHERE shop_id=? AND item_id=?', (shop_id, item_id)).fetchone()
+        else:
+            row = self.db.execute(
+                'SELECT * FROM products WHERE shop_id=? AND item_id IS NULL AND temp_key=?',
+                (shop_id, temp_key)).fetchone() if temp_key else None
+        if row is None:
+            cur = self.db.execute(
+                '''INSERT INTO products(shop_id, item_id, temp_key, identity_status, brand_state,
+                   seller_id, title_display, title_source, title_quality, first_seen_at,
+                   last_seen_at, notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (shop_id, item_id, temp_key, identity_status, brand_state, seller_id,
+                 title_display, title_source, title_quality, ts, ts, notes))
+            return int(cur.lastrowid)
+        old = dict(row)
+        merged_identity = self._merge_identity(old['identity_status'], identity_status)
+        # 标题只在有完整详情标题时更新，绝不用列表截断标题覆盖
+        new_title = old['title_display']
+        new_title_source = old['title_source']
+        new_title_quality = old['title_quality']
+        if title_display and (title_source in ('intent_title', 'ui_title')
+                              or not old['title_display']):
+            new_title = title_display
+            new_title_source = title_source
+            new_title_quality = title_quality
+        self.db.execute(
+            '''UPDATE products SET identity_status=?, brand_state=?, seller_id=?,
+               title_display=?, title_source=?, title_quality=?, last_seen_at=?,
+               notes=CASE WHEN ?<>'' THEN ? ELSE notes END WHERE id=?''',
+            (merged_identity, brand_state or old['brand_state'],
+             seller_id or old['seller_id'], new_title, new_title_source, new_title_quality,
+             ts, notes, notes[:500], old['id']))
+        return int(old['id'])
 
     @staticmethod
     def _merge_identity(old: str, new: str) -> str:
@@ -1002,6 +1378,24 @@ class Store:
                                    unit_wall_ms: int | None = None, notes: str = '',
                                    observed_at: str | None = None) -> int:
         """追加一条 L1/刷新快照。未请求/未知字段写 NULL，不写空串覆盖历史有效值。"""
+        with self.db:
+            return self._record_product_observation_in_tx(
+                product_id=product_id, campaign_id=campaign_id, run_id=run_id,
+                identity_status=identity_status, brand_state=brand_state, fields=fields,
+                evidence_id=evidence_id, observation_kind=observation_kind,
+                fields_requested=fields_requested, fields_unknown=fields_unknown,
+                source_level=source_level, unit_wall_ms=unit_wall_ms, notes=notes,
+                observed_at=observed_at)
+
+    def _record_product_observation_in_tx(self, *, product_id: int, campaign_id: int, run_id: int,
+                                          identity_status: str, brand_state: str,
+                                          fields: dict[str, Any], evidence_id: int,
+                                          observation_kind: str = 'l1_initial',
+                                          fields_requested: Iterable[str] = (),
+                                          fields_unknown: Iterable[str] = (),
+                                          source_level: str = 'detail_ui_intent_whitelist',
+                                          unit_wall_ms: int | None = None, notes: str = '',
+                                          observed_at: str | None = None) -> int:
         def j(name: str) -> str | None:
             if name not in fields:
                 return None
@@ -1015,35 +1409,34 @@ class Store:
         def nullable(name: str) -> Any:
             return fields.get(name) if name in fields else None
 
-        with self.db:
-            cur = self.db.execute(
-                '''INSERT INTO product_observations(product_id, campaign_id, run_id, observed_at,
-                   observation_kind, identity_status, brand_state, title_full, title_source,
-                   title_raw_intent, title_nodes_raw_json, prices_json, display_price_cents,
-                   display_price_label, sales_raw, review_entry_raw, discounts_json,
-                   attributes_json, sku_hint, image_ref, source_level, fields_requested_json,
-                   fields_unknown_json, evidence_id, unit_wall_ms, notes)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                (product_id, campaign_id, run_id, observed_at or util.now_iso(), observation_kind,
-                 identity_status, brand_state,
-                 j('title_full'), j('title_source'), j('title_raw_intent'),
-                 j('title_nodes_raw_json') if 'title_nodes_raw_json' in fields
-                 else (json.dumps(fields['title_nodes_raw'], ensure_ascii=False)
-                       if 'title_nodes_raw' in fields else None),
-                 j('prices_json') if 'prices_json' in fields
-                 else (json.dumps(fields['prices'], ensure_ascii=False) if 'prices' in fields else None),
-                 nullable('display_price_cents'), j('display_price_label'), j('sales_raw'),
-                 j('review_entry_raw'),
-                 j('discounts_json') if 'discounts_json' in fields
-                 else (json.dumps(fields['discounts'], ensure_ascii=False)
-                       if 'discounts' in fields else None),
-                 j('attributes_json') if 'attributes_json' in fields
-                 else (json.dumps(fields['attributes'], ensure_ascii=False)
-                       if 'attributes' in fields else None),
-                 j('sku_hint'), j('image_ref'), source_level,
-                 json.dumps(list(fields_requested), ensure_ascii=False),
-                 json.dumps(list(fields_unknown), ensure_ascii=False),
-                 evidence_id, unit_wall_ms, notes[:500]))
+        cur = self.db.execute(
+            '''INSERT INTO product_observations(product_id, campaign_id, run_id, observed_at,
+               observation_kind, identity_status, brand_state, title_full, title_source,
+               title_raw_intent, title_nodes_raw_json, prices_json, display_price_cents,
+               display_price_label, sales_raw, review_entry_raw, discounts_json,
+               attributes_json, sku_hint, image_ref, source_level, fields_requested_json,
+               fields_unknown_json, evidence_id, unit_wall_ms, notes)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (product_id, campaign_id, run_id, observed_at or util.now_iso(), observation_kind,
+             identity_status, brand_state,
+             j('title_full'), j('title_source'), j('title_raw_intent'),
+             j('title_nodes_raw_json') if 'title_nodes_raw_json' in fields
+             else (json.dumps(fields['title_nodes_raw'], ensure_ascii=False)
+                   if 'title_nodes_raw' in fields else None),
+             j('prices_json') if 'prices_json' in fields
+             else (json.dumps(fields['prices'], ensure_ascii=False) if 'prices' in fields else None),
+             nullable('display_price_cents'), j('display_price_label'), j('sales_raw'),
+             j('review_entry_raw'),
+             j('discounts_json') if 'discounts_json' in fields
+             else (json.dumps(fields['discounts'], ensure_ascii=False)
+                   if 'discounts' in fields else None),
+             j('attributes_json') if 'attributes_json' in fields
+             else (json.dumps(fields['attributes'], ensure_ascii=False)
+                   if 'attributes' in fields else None),
+             j('sku_hint'), j('image_ref'), source_level,
+             json.dumps(list(fields_requested), ensure_ascii=False),
+             json.dumps(list(fields_unknown), ensure_ascii=False),
+             evidence_id, unit_wall_ms, notes[:500]))
         return int(cur.lastrowid)
 
     def get_product(self, product_id: int) -> dict | None:
