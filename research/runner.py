@@ -165,6 +165,7 @@ class Runner:
             summary.update({
                 'status': 'blocked_verify', 'stop_code': 'access_blocked',
                 'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
+                'scan_id': ctx.get('scan_id'),
                 'counters': self.store.get_counters(run_id),
                 'device_stats': self._metrics_diff(stats_start),
                 'timing': self.store.timing_summary(run_id),
@@ -326,7 +327,8 @@ class Runner:
                         shop_id=shop['id'], note='列表屏 OCR 原始证据')
                 screen_no += 1
                 with timing.phase('ocr_extract', 'extract list cards'):
-                    cards_parsed, unrecognized = parsing.extract_list_cards(res.lines, shop)
+                    cards_parsed, unrecognized = parsing.extract_list_cards(
+                        res.lines, shop, screen_no=screen_no)
                     end_marker = parsing.list_end_marker(res.lines)
                 with timing.phase('db_commit', 'persist list screen'):
                     rec = store.record_list_screen(
@@ -621,19 +623,25 @@ class Runner:
 
     @staticmethod
     def _list_only_cards(cards: list[dict]) -> list[dict]:
-        """仅列表层扫描的弱身份键：归一化标题哈希（无商品 ID，不冒充真实 item_id）。
+        """仅列表层扫描的待核实观测键：沿用位置观测键，禁止按标题哈希合并不同商品。
 
-        同屏同名卡追加 #n；跨屏重复标题复用同一键 → record_list_screen 计为重复卡、不新增唯一卡。
+        旧实现用 `lk:sha1(标题)` 跨屏去重，会把同标题不同商品误合并并丢弃后续观测；
+        现在每张卡保留屏幕/列/价格行位置键（obs:*）与标题/价格/销量的非身份 fingerprint，
+        仅作为待核实观测（card_status=listed_only），不创建已确认商品实体。
         """
-        import hashlib
-        counts: dict[str, int] = {}
         out: list[dict] = []
-        for c in cards:
-            base = 'lk:' + hashlib.sha1(util.norm_label(c.get('title_raw', '')).encode('utf-8')).hexdigest()[:12]
-            n = counts.get(base, 0) + 1
-            counts[base] = n
+        seen: dict[str, int] = {}
+        for i, c in enumerate(cards):
             c2 = dict(c)
-            c2['card_key'] = base if n == 1 else f'{base}#{n}'
+            key = str(c2.get('card_key') or '')
+            if not key or key.startswith('lk:'):
+                # 兜底也只用位置上下文，绝不用标题/标题哈希
+                col = c2.get('col') or 'L'
+                y = int(c2.get('tap_y') or i)
+                key = f"obs:0:{col}:{y}"
+            n = seen.get(key, 0) + 1
+            seen[key] = n
+            c2['card_key'] = key if n == 1 else f'{key}#{n}'
             c2['occurrence'] = n
             out.append(c2)
         return out
@@ -729,7 +737,8 @@ class Runner:
                     prefetched = None
                 else:
                     with timing.phase('ocr_extract', 'extract list cards'):
-                        cards, unrecognized = parsing.extract_list_cards(res.lines, shop)
+                        cards, unrecognized = parsing.extract_list_cards(
+                            res.lines, shop, screen_no=screen_no + 1)
                         end_marker = parsing.list_end_marker(res.lines)
                         signature = parsing.list_signature(res.lines)
                 screen_no += 1
@@ -743,7 +752,8 @@ class Runner:
                 current_screen_persisted = True
             else:
                 with timing.phase('ocr_extract', 'extract list cards (resume anchor)'):
-                    prev_cards, _unrec = parsing.extract_list_cards(res.lines, shop)
+                    prev_cards, _unrec = parsing.extract_list_cards(
+                        res.lines, shop, screen_no=screen_no)
                     prev_end = bool(parsing.list_end_marker(res.lines))
                     saved = json.loads((store.get_list_scan(scan_id) or {}).get('anchor_json') or '{}')
                     anchor = {'screen_no': screen_no,
@@ -776,7 +786,8 @@ class Runner:
                 _check_ocr_blocked(cand)
                 self._list_check_info(ctx)
                 with timing.phase('ocr_extract', 'list advance check'):
-                    cand_cards, cand_unrec = parsing.extract_list_cards(cand.lines, shop)
+                    cand_cards, cand_unrec = parsing.extract_list_cards(
+                        cand.lines, shop, screen_no=screen_no + 1)
                     cand_end = parsing.list_end_marker(cand.lines)
                     ok = parsing.cards_advanced(prev_cards, cand_cards, before_end=prev_end,
                                                 cand_end=cand_end)
@@ -802,7 +813,8 @@ class Runner:
                 self._list_check_info(ctx)
                 if parsing.list_end_marker(full.lines) and not parsing.list_end_marker(res.lines):
                     with timing.phase('ocr_extract', 'extract list cards (end screen)'):
-                        end_cards, end_unrec = parsing.extract_list_cards(full.lines, shop)
+                        end_cards, end_unrec = parsing.extract_list_cards(
+                            full.lines, shop, screen_no=screen_no + 1)
                         end_sig = parsing.list_signature(full.lines)
                     if end_sig != (anchor.get('screen_sig') or ''):
                         screen_no += 1
@@ -967,10 +979,18 @@ class Runner:
             prior_products = [dict(r) for r in prior]
             if len(prior_products) == 1:
                 p = prior_products[0]
+                l1_only_done = bool(
+                    mode == 'l1_only' and p['identity_status'] == 'verified'
+                    and store.db.execute(
+                        'SELECT 1 FROM product_observations WHERE product_id=? AND campaign_id=? LIMIT 1',
+                        (p['product_id'], campaign_id)).fetchone())
                 done = (p['l2_status'] in ('complete', 'limited_complete')
-                        or p['identity_status'] in ('other_brand', 'pending', 'conflict'))
+                        or p['identity_status'] in ('other_brand', 'pending', 'conflict')
+                        or l1_only_done)
                 if done:
-                    status = 'skipped_completed' if p['l2_status'] in ('complete', 'limited_complete') else 'skipped_identity_resolved'
+                    status = ('skipped_completed'
+                              if (p['l2_status'] in ('complete', 'limited_complete') or l1_only_done)
+                              else 'skipped_identity_resolved')
                     store.update_card_resolution(card_id, status, product_id=int(p['product_id']),
                                                  note='台账已完成/身份已定，重扫不再进详情', now=self.now_fn())
                     timing.counter('revisit_skipped')
@@ -1087,16 +1107,28 @@ class Runner:
         with timing.phase('ocr_extract', 'parse detail'):
             detail = parsing.parse_detail(ui, intent, card, shop, direct=direct,
                                           direct_shop_verified=direct_shop_verified)
-        # 商品身份/记录
+        # 商品身份/记录：仅真实 item_id + 店铺 seller_id 确证（verified）才并入 (shop_id, item_id)
+        # 唯一实体；无 ID/待核实/冲突一律使用本卡观测级临时键，不按标题或标题哈希合并。
         item_id = detail['item_id'] or None
-        temp_key = '' if item_id else (f"unidentified:direct:{direct_key}" if direct
-                                       else f"unidentified:{scan_id}:{card_id}")
-        product_id = store.upsert_product(
-            shop['id'], item_id=item_id, temp_key=temp_key,
-            identity_status=detail['identity_status'], brand_state=detail['brand_state'],
-            seller_id=detail['seller_id'], title_display=detail['title_full'],
-            title_source=detail['title_source'], title_quality=detail['title_quality'],
-            notes='；'.join(detail['identity_reasons'])[:500], now=self.now_fn())
+        identity_notes = '；'.join(detail['identity_reasons'])
+        if detail['identity_status'] == 'verified' and item_id:
+            product_id = store.upsert_product(
+                shop['id'], item_id=item_id, temp_key='',
+                identity_status=detail['identity_status'], brand_state=detail['brand_state'],
+                seller_id=detail['seller_id'], title_display=detail['title_full'],
+                title_source=detail['title_source'], title_quality=detail['title_quality'],
+                notes=identity_notes[:500], now=self.now_fn())
+        else:
+            temp_key = (f"unresolved:direct:{direct_key}" if direct
+                        else f"unresolved:{scan_id}:{card_id}")
+            if item_id:
+                identity_notes = (identity_notes + f'；详情Intent商品ID={item_id}（未并入已确认实体）').strip('；')
+            product_id = store.upsert_product(
+                shop['id'], item_id=None, temp_key=temp_key,
+                identity_status=detail['identity_status'], brand_state=detail['brand_state'],
+                seller_id=detail['seller_id'], title_display=detail['title_full'],
+                title_source=detail['title_source'], title_quality=detail['title_quality'],
+                notes=identity_notes[:500], now=self.now_fn())
         # 标题区域截图（必要小图）
         title_shot = None
         bounds = detail.get('title_bounds')

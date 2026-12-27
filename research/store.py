@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
@@ -408,6 +409,10 @@ class IsolationError(ValueError):
     """拒绝打开非 research_v1 的旧库或混杂库。"""
 
 
+class CardIdentityError(ValueError):
+    """待核实卡片跨店归属、无真实 ID 或卖家不一致时拒绝合并实体。"""
+
+
 class Store:
     def __init__(self, db: sqlite3.Connection, path: str | Path):
         self.db = db
@@ -784,6 +789,154 @@ class Store:
     def get_list_screens(self, scan_id: int) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             'SELECT * FROM list_screens WHERE scan_id=? ORDER BY screen_no', (scan_id,))]
+
+    # ------------------------------------------------------------------ 身份闭环 / 待核实队列
+    def get_card_with_scan(self, card_id: int) -> dict | None:
+        row = self.db.execute(
+            '''SELECT lc.*, ls.shop_id AS scan_shop_id, ls.campaign_id AS scan_campaign_id,
+                      ls.run_id AS scan_run_id
+               FROM list_cards lc JOIN list_scans ls ON ls.id=lc.scan_id WHERE lc.id=?''',
+            (card_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_verification_queue(self, *, scan_id: int | None = None,
+                               shop_id: int | None = None,
+                               statuses: Iterable[str] | None = None) -> list[dict]:
+        """待核实/待处理卡片队列（只读）；默认返回全部状态，可按状态过滤。"""
+        sql = ('SELECT lc.*, ls.shop_id AS scan_shop_id, ls.status AS scan_status '
+               'FROM list_cards lc JOIN list_scans ls ON ls.id=lc.scan_id WHERE 1=1')
+        args: list[Any] = []
+        if scan_id is not None:
+            sql += ' AND lc.scan_id=?'
+            args.append(scan_id)
+        if shop_id is not None:
+            sql += ' AND ls.shop_id=?'
+            args.append(shop_id)
+        if statuses:
+            sts = list(statuses)
+            if sts:
+                sql += ' AND lc.status IN (%s)' % ','.join('?' for _ in sts)
+                args.extend(sts)
+        sql += ' ORDER BY lc.scan_id, lc.screen_no, lc.id'
+        return [dict(r) for r in self.db.execute(sql, args)]
+
+    def resolve_card_identity(self, card_id: int, *, shop_id: int, item_id: str = '',
+                              seller_id: str = '', identity_status: str = 'verified',
+                              brand_state: str = 'unknown', title_display: str = '',
+                              title_source: str = '', title_quality: str = '',
+                              card_status: str = '', notes: str = '',
+                              now: str | None = None) -> dict[str, Any]:
+        """待核实卡片 → 真实商品身份闭环（幂等、拒绝跨店/无 ID 合并）。
+
+        - verified 必须同时具备真实数字 item_id（5–24 位）与店铺 seller_id 一致；
+        - 仅 verified 可并入 (shop_id, item_id) 唯一商品实体；其余状态只更新卡片队列，
+          不创建/合并商品实体（无 ID 弱卡/冲突卡不计入已确认唯一商品）；
+        - 同一 card_id 重复解析为同一商品幂等返回；解析为不同商品/跨店/卖家不一致抛
+          CardIdentityError，绝不静默改绑。
+        """
+        ts = now or util.now_iso()
+        card = self.get_card_with_scan(card_id)
+        if not card:
+            raise ValueError(f'列表卡不存在：{card_id}')
+        if int(card['scan_shop_id']) != int(shop_id):
+            raise CardIdentityError(
+                f"跨店卡片归属被拒绝：card={card_id} scan_shop_id={card['scan_shop_id']} shop_id={shop_id}")
+        shop = self.get_shop_by_id(int(shop_id))
+        if not shop:
+            raise ValueError(f'店铺不存在：{shop_id}')
+        item_id = (item_id or '').strip()
+        seller_id = (seller_id or '').strip()
+        if identity_status != 'verified':
+            status = card_status or (
+                'conflict' if identity_status == 'conflict' else
+                'other_brand' if identity_status == 'other_brand' else
+                'pending_identity')
+            note = (notes or f'未确证身份（{identity_status}），不合并商品实体').strip()
+            if card.get('product_id'):
+                bound_row = self.get_product(int(card['product_id']))
+                if bound_row and bound_row.get('identity_status') == 'verified':
+                    raise CardIdentityError(
+                        f'已绑定已确证商品的卡片不得改回未验证状态：card={card_id}')
+            self.update_card_resolution(card_id, status, note=note, now=ts)
+            return {'card_id': card_id, 'status': status,
+                    'product_id': card.get('product_id'),
+                    'created': False, 'idempotent': True, 'identity_status': identity_status}
+        if not re.fullmatch(r'\d{5,24}', item_id):
+            raise CardIdentityError('真实商品 ID 缺失或非法：禁止用 OCR/标题哈希合并实体')
+        configured_seller = str(shop.get('seller_id') or '').strip()
+        if not configured_seller or not seller_id:
+            raise CardIdentityError('店铺卖家 ID 未确证：禁止合并商品实体')
+        if str(seller_id) != configured_seller:
+            raise CardIdentityError(
+                f"卖家 ID 与店铺不一致，拒绝归属/合并：shop={configured_seller} detail={seller_id}")
+        existing_product = self.get_product_by_item(int(shop_id), item_id)
+        bound_id = int(card['product_id']) if card.get('product_id') else None
+        status = card_status or 'l1_complete'
+        if bound_id is not None:
+            if existing_product and int(existing_product['id']) == bound_id:
+                if card.get('status') != status:
+                    self.update_card_resolution(card_id, status, product_id=bound_id,
+                                                note=notes or '身份闭环幂等重放', now=ts)
+                return {'card_id': card_id, 'status': status, 'product_id': bound_id,
+                        'created': False, 'idempotent': True, 'identity_status': 'verified'}
+            raise CardIdentityError(
+                f'同一卡片已绑定其它商品，拒绝改绑：card={card_id} bound={bound_id} new={item_id}')
+        # 同店同 item_id 已存在则复用（同 ID 标题改变/重复观测归并到同一实体）
+        product_id = self.upsert_product(
+            int(shop_id), item_id=item_id, identity_status='verified', brand_state=brand_state,
+            seller_id=seller_id, title_display=title_display, title_source=title_source,
+            title_quality=title_quality, notes=notes, now=ts)
+        self.update_card_resolution(card_id, status, product_id=product_id,
+                                    note=notes or '真实 item_id + 店铺 seller_id 已确证', now=ts)
+        return {'card_id': card_id, 'status': status, 'product_id': product_id,
+                'created': existing_product is None, 'idempotent': False,
+                'identity_status': 'verified'}
+
+    def verification_queue_summary(self, *, scan_id: int | None = None,
+                                   campaign_id: int | None = None,
+                                   shop_id: int | None = None) -> dict[str, Any]:
+        """待核实队列/确认商品计数（单列；未知分母不猜覆盖率）。"""
+        where = ['1=1']
+        args: list[Any] = []
+        if scan_id is not None:
+            where.append('ls.id=?')
+            args.append(scan_id)
+        if campaign_id is not None:
+            where.append('ls.campaign_id=?')
+            args.append(campaign_id)
+        if shop_id is not None:
+            where.append('ls.shop_id=?')
+            args.append(shop_id)
+        cond = ' AND '.join(where)
+        by_status = {r['status']: int(r['n']) for r in self.db.execute(
+            f'''SELECT lc.status AS status, COUNT(*) AS n FROM list_cards lc
+                JOIN list_scans ls ON ls.id=lc.scan_id WHERE {cond} GROUP BY lc.status''', args)}
+        total = sum(by_status.values())
+        pending_states = ('pending', 'listed_only', 'pending_identity')
+        pending = sum(by_status.get(s, 0) for s in pending_states)
+        conflict = by_status.get('conflict', 0)
+        failed = by_status.get('failed_detail', 0)
+        confirmed = int(self.db.execute(
+            f'''SELECT COUNT(DISTINCT p.id) AS n FROM list_cards lc
+                JOIN list_scans ls ON ls.id=lc.scan_id
+                JOIN products p ON p.id=lc.product_id
+                WHERE {cond} AND p.identity_status='verified'
+                  AND p.item_id IS NOT NULL AND p.item_id<>'' ''', args).fetchone()['n'] or 0)
+        linked_confirmed = int(self.db.execute(
+            f'''SELECT COUNT(*) AS n FROM list_cards lc
+                JOIN list_scans ls ON ls.id=lc.scan_id
+                JOIN products p ON p.id=lc.product_id
+                WHERE {cond} AND p.identity_status='verified' ''', args).fetchone()['n'] or 0)
+        linked_any = int(self.db.execute(
+            f'''SELECT COUNT(*) AS n FROM list_cards lc JOIN list_scans ls ON ls.id=lc.scan_id
+                WHERE {cond} AND lc.product_id IS NOT NULL''', args).fetchone()['n'] or 0)
+        return {'cards_total': total, 'by_status': by_status, 'pending_verification': pending,
+                'conflict': conflict, 'failed': failed,
+                'cards_linked_product': linked_confirmed,
+                'cards_linked_unresolved_product': max(0, linked_any - linked_confirmed),
+                'confirmed_products': confirmed,
+                'note': 'listed_only/pending/pending_identity 为待核实观测，不计入已确认唯一商品；'
+                        '无可靠末页时分母未知，不猜覆盖率'}
 
     # ------------------------------------------------------------------ 商品/观察
     def upsert_product(self, shop_id: int, *, item_id: str | None, temp_key: str = '',
@@ -1324,5 +1477,6 @@ class Store:
             'valid_price_products': price_ranges,
             'evidence_counts': evidence_counts,
             'screenshot_count': int(shots['n'] or 0),
+            'verification_queue': self.verification_queue_summary(campaign_id=campaign_id),
             'counters': counters,
         }

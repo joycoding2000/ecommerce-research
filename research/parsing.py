@@ -251,8 +251,14 @@ def list_signature(lines) -> str:
     return '\x1f'.join(f'{util.compact(ln.text)}@{ln.x},{ln.y}' for ln in items)
 
 
-def extract_list_cards(lines, shop: dict, width: int = 1080, height: int = 2400) -> tuple[list[dict], int]:
-    """从列表截图 OCR 行聚类出卡片（双列，标题在价格上方，销量同行/邻近）。"""
+def extract_list_cards(lines, shop: dict, width: int = 1080, height: int = 2400,
+                       screen_no: int | None = None) -> tuple[list[dict], int]:
+    """从列表截图 OCR 行聚类出卡片（双列，标题在价格上方，销量同行/邻近）。
+
+    卡片键是“观测位置键”（屏幕/列/价格行 y），只用于遍历与待核实观察，绝不按标题或
+    标题哈希合并不同商品；标题/价格/销量指纹仅作非身份线索保存在 fingerprint 字段。
+    只有进入详情取得真实 item_id + 店铺身份确证后，才可按 (shop_id, item_id) 合并实体。
+    """
     top, bottom = list_geometry(lines, height)
     col_mid = width // 2
     cols: dict[int, list] = {0: [], 1: []}
@@ -264,7 +270,8 @@ def extract_list_cards(lines, shop: dict, width: int = 1080, height: int = 2400)
         cols[0 if ln.cx < col_mid else 1].append(ln)
     cards: list[dict] = []
     unrecognized = 0
-    seen_fp: dict[str, int] = {}
+    seen_pos: dict[str, int] = {}
+    scr = int(screen_no) if screen_no is not None else 0
     for col, items in cols.items():
         items.sort(key=lambda n: (n.y, n.x))
         price_lines = [ln for ln in items if ITEMS_RE.search(_nfkc(ln.compact()))]
@@ -317,10 +324,13 @@ def extract_list_cards(lines, shop: dict, width: int = 1080, height: int = 2400)
             sig = '|'.join((util.norm_label(title), str(cents), util.norm_label(sales),
                             util.norm_label(rank), util.norm_label(extras[0] if extras else '')))
             fp = hashlib.sha1(sig.encode('utf-8')).hexdigest()[:12]
-            base_key = 'fp:' + fp
-            seen_fp[base_key] = seen_fp.get(base_key, 0) + 1
-            occurrence = seen_fp[base_key]
-            key = base_key if occurrence == 1 else f'{base_key}#{occurrence}'
+            # 非身份线索（仅用于审计/推进辅助），不参与实体合并或跨屏去重
+            fingerprint = 'fp:' + fp
+            # 观测位置键：同一屏同一列同一价格行才是同一观测；跨屏/换位不复用标题哈希
+            obs_base = f'obs:{scr}:{col_tag}:{int(pl.y)}'
+            seen_pos[obs_base] = seen_pos.get(obs_base, 0) + 1
+            occurrence = seen_pos[obs_base]
+            key = obs_base if occurrence == 1 else f'{obs_base}#{occurrence}'
             brand_state, brand_ev = classify_brand(title, shop)
             raw_lines = []
             for ln in sorted(items, key=lambda n: (n.y, n.x)):
@@ -328,7 +338,8 @@ def extract_list_cards(lines, shop: dict, width: int = 1080, height: int = 2400)
                     raw_lines.append({'text': ln.text, 'compact': util.compact(ln.text),
                                       'x': ln.x, 'y': ln.y, 'w': ln.w, 'h': ln.h})
             cards.append({
-                'card_key': key, 'occurrence': occurrence, 'col': col_tag,
+                'card_key': key, 'fingerprint': fingerprint,
+                'screen_no': scr, 'occurrence': occurrence, 'col': col_tag,
                 'title_raw': title, 'price_text': parsed_price['text'],
                 'price_label': label, 'price_cents': cents, 'sales_raw': sales,
                 'extras': extras[:6], 'rank_raw': rank,
@@ -538,10 +549,13 @@ def parse_detail(ui, intent: dict, card: dict | None, shop: dict, *, direct: boo
 
     # 商品 ID
     intent_item = (intent.get('item_id') or '').strip()
+    if not re.fullmatch(r'\d{5,24}', intent_item or ''):
+        intent_item = ''
     page_ids = list(dict.fromkeys(DETAIL_ID_RE.findall(joined)))
     id_conflict = False
     if intent_item:
         item_id = intent_item
+        item_id_source = 'intent_id'
         if page_ids and intent_item not in page_ids:
             id_conflict = True
         if len(page_ids) > 1:
@@ -550,12 +564,15 @@ def parse_detail(ui, intent: dict, card: dict | None, shop: dict, *, direct: boo
             id_conflict = True
     elif page_ids:
         item_id = page_ids[0]
+        item_id_source = 'page_ui_id'
         if len(page_ids) > 1:
             id_conflict = True
     else:
         item_id = ''
+        item_id_source = ''
     if not re.fullmatch(r'\d{5,24}', item_id or ''):
         item_id = ''
+        item_id_source = ''
 
     # 店铺/卖家核对
     seller_id = (intent.get('seller_id') or '').strip()
@@ -663,6 +680,7 @@ def parse_detail(ui, intent: dict, card: dict | None, shop: dict, *, direct: boo
         reasons = []
     return {
         'item_id': item_id,
+        'item_id_source': item_id_source,
         'intent_item_id': intent_item,
         'page_item_ids': page_ids,
         'identity_status': identity_status,

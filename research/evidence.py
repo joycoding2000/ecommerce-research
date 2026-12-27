@@ -20,6 +20,8 @@ SENSITIVE_KEY_RE = re.compile(
     r'(?:password|passwd|pwd|cookie|token|credential|secret|session|account|username|'
     r'phone|mobile|tel|address|receiver|order_?id|buyer|nick|nickname|openid|unionid|'
     r'idcard|id_card|email|alipay|payment|card_?no)', re.I)
+# 白名单键含 "tel" 子串（whi-tel-ist），不可被敏感键正则误删；Intent 白名单是身份/标题/价格原始证据。
+SAFE_PAYLOAD_KEYS = frozenset({'intent_whitelist'})
 MAX_LIST_ITEMS = 200
 MAX_STRING_LEN = 4000
 
@@ -56,7 +58,7 @@ def sanitize_payload(value: Any, *, depth: int = 0) -> tuple[Any, bool]:
         out: dict[str, Any] = {}
         for key, val in value.items():
             k = str(key)
-            if SENSITIVE_KEY_RE.search(k):
+            if SENSITIVE_KEY_RE.search(k) and k.strip().lower() not in SAFE_PAYLOAD_KEYS:
                 # 敏感键按白名单剔除（不是数组/字符串截断，不置 truncated）
                 continue
             clean, cut = sanitize_payload(val, depth=depth + 1)
