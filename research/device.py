@@ -162,6 +162,49 @@ class SafetyGate:
         self.call_count = 0
         self._target_account_label = (target_account_label or '').strip() or None
         self.ordinary_account_selects = 0
+        self.last_info: dict[str, Any] | None = None
+        self.last_activity_short = ''
+        self.last_package = ''
+
+    @staticmethod
+    def is_account_switch_activity(short: str, package: str = '') -> bool:
+        s = str(short or '').strip()
+        p = str(package or '').strip()
+        return (bool(s) and 'AccountSwitch' in s
+                and not is_blocked_activity(s)
+                and (not p or p == TAOBAO_PACKAGE))
+
+    def _record_info(self, info: Any) -> tuple[str, str]:
+        if isinstance(info, dict):
+            self.last_info = dict(info)
+            short = str(info.get('short') or '').strip()
+            pkg = str(info.get('package') or '').strip()
+        else:
+            self.last_info = {'short': '', 'package': ''}
+            short, pkg = '', ''
+        self.last_activity_short = short
+        self.last_package = pkg
+        return short, pkg
+
+    def check_activity_info(self, info: Any, *, texts: Iterable[str] = (),
+                            is_list: bool = False,
+                            allow_selector_activity: bool = True) -> dict[str, Any]:
+        """对页面元信息（及可选文本）执行确定性 classify_page 判定；阻断项立即锁死。"""
+        short, pkg = self._record_info(info)
+        text_list = [str(t or '').strip() for t in (texts or ()) if str(t or '').strip()]
+        cls = classify_page(short, package=pkg, texts=text_list, is_list=is_list)
+        cat = cls['category']
+        if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
+            reason = f"{cat}:{cls['reason']}"
+            self.mark_blocked(reason, category=cat)
+            raise AccessBlocked(reason)
+        if cat == PAGE_UNKNOWN:
+            if allow_selector_activity and not text_list and self.is_account_switch_activity(short, pkg):
+                return cls
+            reason = f"{PAGE_UNKNOWN}:{cls['reason']}"
+            self.mark_blocked(reason, category=PAGE_UNKNOWN)
+            raise AccessBlocked(reason)
+        return cls
 
     def mark_blocked(self, reason: str, *, category: str = '') -> None:
         self.blocked = True
@@ -185,15 +228,22 @@ class SafetyGate:
 
     def handle_ordinary_account_selector(self, info: dict, texts: Iterable[str] = ()) -> dict[str, Any]:
         """仅在已认证会话内非安全非认证普通账号选择器 + 本机明确配置时允许一次正常 UI 选择；否则阻断。"""
-        short = (info or {}).get('short', '') if isinstance(info, dict) else ''
-        pkg = (info or {}).get('package', '') if isinstance(info, dict) else ''
-        cls = classify_page(short, package=pkg, texts=texts)
+        short, pkg = self._record_info(info)
+        text_list = [str(t or '').strip() for t in (texts or ()) if str(t or '').strip()]
+        cls = classify_page(short, package=pkg, texts=text_list)
         cat = cls['category']
         if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
             reason = f"{cat}:{cls['reason']}"
             self.mark_blocked(reason, category=cat)
             raise AccessBlocked(reason)
-        if cat != PAGE_ORDINARY_ACCOUNT_SELECTOR:
+        is_switch_candidate = (
+            cat == PAGE_UNKNOWN and not text_list and self.is_account_switch_activity(short, pkg)
+        )
+        if cat == PAGE_UNKNOWN and not is_switch_candidate:
+            reason = f"{PAGE_UNKNOWN}:{cls['reason']}"
+            self.mark_blocked(reason, category=PAGE_UNKNOWN)
+            raise AccessBlocked(reason)
+        if cat != PAGE_ORDINARY_ACCOUNT_SELECTOR and not is_switch_candidate:
             return cls
         if self.blocked or self.ordinary_account_selects >= 1 or not self._target_account_label:
             reason = '普通账号选择缺少本机明确配置或已达单次上限，按阻断停止'
@@ -208,7 +258,7 @@ class SafetyGate:
             reason = '普通账号选择页面出现密码输入节点，按阻断停止'
             self.mark_blocked(reason, category=PAGE_RELOGIN_AUTH)
             raise AccessBlocked(reason)
-        # 二次用完整 UI 节点复核分类，防止出现登录/验证文案
+        # 二次用完整 UI 节点复核分类，防止出现登录/验证文案或缺少已认证会话证明
         cls2 = classify_page(short, package=pkg, texts=ui.words())
         if cls2['category'] != PAGE_ORDINARY_ACCOUNT_SELECTOR:
             reason = f"{cls2['category']}:{cls2['reason']}"
@@ -234,7 +284,7 @@ class SafetyGate:
         self.tap(center[0], center[1])
         after = self.act_info()
         return {'category': PAGE_ORDINARY_ACCOUNT_SELECTOR, 'selected': True,
-                'after_activity': (after or {}).get('short', '')}
+                'after_activity': (after or {}).get('short', ''), 'after_info': after}
 
     def _invoke(self, name: str, *args, **kwargs):
         if self.blocked:
@@ -253,22 +303,12 @@ class SafetyGate:
 
     def preflight_check(self):
         info = self._invoke('preflight_check')
-        short = (info or {}).get('short', '') if isinstance(info, dict) else ''
-        if is_blocked_activity(short):
-            cat = PAGE_SECURITY_VERIFY if is_verify_activity(short) else PAGE_RELOGIN_AUTH
-            reason = ('安全验证页面：' if is_verify_activity(short) else '登录页面：') + short
-            self.mark_blocked(reason, category=cat)
-            raise AccessBlocked(reason)
+        self.check_activity_info(info, allow_selector_activity=True)
         return info
 
     def act_info(self):
         info = self._invoke('act_info')
-        short = (info or {}).get('short', '') if isinstance(info, dict) else ''
-        if is_blocked_activity(short):
-            cat = PAGE_SECURITY_VERIFY if is_verify_activity(short) else PAGE_RELOGIN_AUTH
-            reason = ('安全验证页面：' if is_verify_activity(short) else '登录页面：') + short
-            self.mark_blocked(reason, category=cat)
-            raise AccessBlocked(reason)
+        self.check_activity_info(info, allow_selector_activity=True)
         return info
 
     def current_activity_short(self) -> str:
@@ -368,11 +408,14 @@ class AdbDevice:
 
     def assert_not_blocked_activity(self, info: dict | None = None) -> dict:
         info = info or self.act_info()
-        short = info.get('short', '')
-        if is_verify_activity(short):
-            raise AccessBlocked(f"安全验证页面：{short}")
-        if is_login_activity(short):
-            raise AccessBlocked(f"登录页面：{short}")
+        short = (info or {}).get('short', '') if isinstance(info, dict) else ''
+        pkg = (info or {}).get('package', '') if isinstance(info, dict) else ''
+        cls = classify_page(short, package=pkg)
+        cat = cls['category']
+        if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
+            raise AccessBlocked(f"{cat}:{cls['reason']}")
+        if cat == PAGE_UNKNOWN and not SafetyGate.is_account_switch_activity(short, pkg):
+            raise AccessBlocked(f"{PAGE_UNKNOWN}:{cls['reason']}")
         return info
 
     def dump_ui(self, attempts: int = 2) -> UI | None:
@@ -390,9 +433,20 @@ class AdbDevice:
                 try:
                     ui = parse_ui(raw)
                     if ui.words():
-                        self.assert_not_blocked_activity()
-                        if BLOCK_RE.search(' '.join(ui.words())):
-                            m = BLOCK_RE.search(' '.join(ui.words()))
+                        info = self.assert_not_blocked_activity()
+                        words = ui.words()
+                        cls = classify_page(
+                            (info or {}).get('short', ''),
+                            package=(info or {}).get('package', ''),
+                            texts=words,
+                        )
+                        if cls['category'] == PAGE_ORDINARY_ACCOUNT_SELECTOR:
+                            return ui
+                        if cls['stop_required']:
+                            raise AccessBlocked(f"{cls['category']}:{cls['reason']}")
+                        joined_words = ' '.join(words)
+                        if BLOCK_RE.search(joined_words):
+                            m = BLOCK_RE.search(joined_words)
                             raise AccessBlocked(m.group(0) if m else '页面验证关键字')
                         return ui
                 except AccessBlocked:
@@ -414,7 +468,11 @@ class AdbDevice:
         joined = ''.join(compact(ln.text) for ln in res.lines)
         m = BLOCK_RE.search(joined)
         if m:
-            raise AccessBlocked(m.group(0))
+            if not (ORDINARY_SELECTOR_CUE_RE.search(joined)
+                    and ACTIVE_SESSION_PROOF_RE.search(joined)
+                    and not VERIFY_TEXT_RE.search(joined)
+                    and not RELOGIN_TEXT_RE.search(joined)):
+                raise AccessBlocked(m.group(0))
         res.image_png = png  # 仅内存像素判定；不落盘、不写数据库
         return res
 
@@ -491,7 +549,11 @@ class AdbDevice:
         joined = ''.join(compact(ln.text) for ln in res.lines)
         m = BLOCK_RE.search(joined)
         if m:
-            raise AccessBlocked(m.group(0))
+            if not (ORDINARY_SELECTOR_CUE_RE.search(joined)
+                    and ACTIVE_SESSION_PROOF_RE.search(joined)
+                    and not VERIFY_TEXT_RE.search(joined)
+                    and not RELOGIN_TEXT_RE.search(joined)):
+                raise AccessBlocked(m.group(0))
         return res
 
     @staticmethod

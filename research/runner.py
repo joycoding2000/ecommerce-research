@@ -24,6 +24,7 @@ from .device import (
     PAGE_RELOGIN_AUTH,
     PAGE_SECURITY_VERIFY,
     PAGE_UNKNOWN,
+    TAOBAO_PACKAGE,
     SafetyGate,
     classify_page,
     is_access_blocked,
@@ -59,10 +60,22 @@ def _is_login_activity(short: str) -> bool:
     return is_login_activity(short)
 
 
-def _check_ocr_blocked(res) -> None:
+def _ocr_texts(res) -> list[str]:
+    return [str(ln.text) for ln in (getattr(res, 'lines', None) or []) if str(getattr(ln, 'text', '') or '').strip()]
+
+
+def _check_ocr_blocked(res, *, activity_short: str = 'ShopActivity',
+                       package: str = TAOBAO_PACKAGE, is_list: bool = False) -> dict[str, Any]:
+    texts = _ocr_texts(res)
+    cls = classify_page(activity_short, package=package, texts=texts, is_list=is_list)
+    if cls['category'] in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
+        raise AccessBlocked(f"{cls['category']}:{cls['reason']}")
+    if cls['category'] == PAGE_ORDINARY_ACCOUNT_SELECTOR:
+        return cls
     m = BLOCK_RE.search(_ocr_joined(res))
     if m:
         raise AccessBlocked(m.group(0))
+    return cls
 
 
 class Runner:
@@ -109,6 +122,77 @@ class Runner:
                 self.stop_file.unlink()
             except OSError:
                 pass
+
+    def _check_page(self, ctx: dict, info: dict | None, *, texts: list[str] | tuple[str, ...] = (),
+                    is_list: bool = False) -> tuple[dict, bool]:
+        """实时页面检查点：统一走 classify_page() 与普通账号选择门禁。返回 (当前 info, 是否已处理普通账号选择)。"""
+        info_dict = dict(info) if isinstance(info, dict) else {'package': '', 'short': ''}
+        short = str(info_dict.get('short') or '').strip()
+        pkg = str(info_dict.get('package') or '').strip()
+        last_ctx = ctx.setdefault('last_context', {})
+        last_ctx['activity_short'] = short
+        last_ctx['package'] = pkg
+        text_list = [str(t or '').strip() for t in (texts or ()) if str(t or '').strip()]
+        cls = classify_page(short, package=pkg, texts=text_list, is_list=is_list)
+        cat = cls['category']
+        if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
+            reason = f"{cat}:{cls['reason']}"
+            self.gate.mark_blocked(reason, category=cat)
+            raise AccessBlocked(reason)
+        if cat == PAGE_ORDINARY_ACCOUNT_SELECTOR or (
+            cat == PAGE_UNKNOWN and not text_list
+            and self.gate.is_account_switch_activity(short, pkg)
+        ):
+            sel = self.gate.handle_ordinary_account_selector(info_dict, texts=text_list)
+            after_info = sel.get('after_info') if isinstance(sel, dict) else None
+            if not isinstance(after_info, dict):
+                after_info = self.gate.act_info()
+            last_ctx['activity_short'] = str(after_info.get('short') or '').strip()
+            last_ctx['package'] = str(after_info.get('package') or '').strip()
+            try:
+                self.store.record_run_event(
+                    ctx['run_id'], 'ordinary_account_select',
+                    unit_key=f"run:{ctx['run_id']}", outcome='selected',
+                    reason_code=PAGE_ORDINARY_ACCOUNT_SELECTOR,
+                    detail=f"from={short} to={last_ctx['activity_short']}",
+                    now=self.now_fn())
+            except Exception:
+                pass
+            return after_info, True
+        if cat == PAGE_UNKNOWN:
+            reason = f"{PAGE_UNKNOWN}:{cls['reason']}"
+            self.gate.mark_blocked(reason, category=PAGE_UNKNOWN)
+            raise AccessBlocked(reason)
+        return info_dict, False
+
+    def _check_ocr_page(self, ctx: dict, res, *, info: dict | None = None,
+                        is_list: bool = False) -> tuple[dict | None, bool]:
+        """OCR 实时页面检查点：阻断文案零额外设备调用直接拦停；强正面普通账号选择器触发门禁。"""
+        texts = _ocr_texts(res)
+        last_ctx = ctx.get('last_context') or {}
+        if isinstance(info, dict):
+            short = str(info.get('short') or '').strip()
+            pkg = str(info.get('package') or '').strip()
+        else:
+            short = str(last_ctx.get('activity_short') or 'ShopActivity').strip()
+            pkg = str(last_ctx.get('package') or TAOBAO_PACKAGE).strip()
+        cls = classify_page(short, package=pkg, texts=texts, is_list=is_list)
+        cat = cls['category']
+        if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
+            reason = f"{cat}:{cls['reason']}"
+            self.gate.mark_blocked(reason, category=cat)
+            raise AccessBlocked(reason)
+        if cat == PAGE_ORDINARY_ACCOUNT_SELECTOR:
+            cur_info = info if isinstance(info, dict) else self.gate.act_info()
+            return self._check_page(ctx, cur_info, texts=texts, is_list=is_list)
+        if isinstance(info, dict) and cat == PAGE_UNKNOWN:
+            return self._check_page(ctx, info, texts=texts, is_list=is_list)
+        m = BLOCK_RE.search(_ocr_joined(res))
+        if m:
+            reason = m.group(0)
+            self.gate.mark_blocked(reason, category=self.gate.infer_block_category(reason, short))
+            raise AccessBlocked(reason)
+        return info, False
 
     def _write_operator_notice(self, *, needs_human_action: bool, page_category: str,
                                stop_code: str, stop_detail: str, shop: dict,
@@ -200,7 +284,8 @@ class Runner:
                     outcome='recovered', reason_code='persisted_evidence_unique',
                     detail=f"product_id={item.get('product_id')} evidence_id={item.get('evidence_id')}",
                     now=self.now_fn())
-            self.gate.preflight_check()
+            preflight_info = self.gate.preflight_check()
+            self._check_page(ctx, preflight_info)
             if mode == 'l1_list':
                 result = self._run_list_impl(
                     ctx, max_screens=max_screens, max_seconds=max_seconds,
@@ -216,6 +301,7 @@ class Runner:
             status = result['status']
             summary.update(result)
             summary['status'] = status
+            summary['run_status'] = status
             summary['scan_id'] = ctx.get('scan_id')
             summary['items'] = ctx.get('items_processed', [])
             summary['product_timings'] = ctx.get('product_timings', [])
@@ -264,7 +350,7 @@ class Runner:
                 run_id, 'owner_stop', outcome='paused_owner', reason_code='owner_stop',
                 detail=str(exc)[:300], now=self.now_fn())
             summary.update({
-                'status': 'paused_owner', 'stop_code': 'owner_stop',
+                'status': 'paused_owner', 'run_status': 'paused_owner', 'stop_code': 'owner_stop',
                 'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
                 'scan_id': scan_id, 'scan_status': 'paused_owner' if scan_id else '',
                 'items': ctx.get('items_processed', []),
@@ -286,7 +372,10 @@ class Runner:
                 anchor=anchor, verification_queue=summary.get('verification_queue'))
             return summary
         except AccessBlocked as exc:
-            act_short = ctx.get('last_context', {}).get('activity_short', '')
+            if isinstance(self.gate.last_info, dict):
+                act_short = str(self.gate.last_info.get('short') or '')
+            else:
+                act_short = str(ctx.get('last_context', {}).get('activity_short') or '')
             page_cat = self.gate.block_category or self.gate.infer_block_category(str(exc), act_short)
             self.gate.mark_blocked(str(exc), category=page_cat)
             # 阻断后零设备调用：只写数据库证据/断点/通知状态
@@ -295,6 +384,7 @@ class Runner:
             ctx['blocked'] = True
             scan_id = ctx.get('scan_id')
             anchor = ctx.get('last_anchor') or {}
+            actual_scan_status = ''
             if scan_id:
                 try:
                     scan_row = self.store.get_list_scan(int(scan_id))
@@ -304,6 +394,8 @@ class Runner:
                         self.store.update_scan_anchor(
                             int(scan_id), anchor=anchor,
                             stop_reason=f'{page_cat}：{str(exc)[:220]}')
+                    if scan_row:
+                        actual_scan_status = str(scan_row.get('status') or '')
                 except Exception:
                     pass
             db_errors: list[str] = []
@@ -329,11 +421,12 @@ class Runner:
                                         reason_code=page_cat or 'access_blocked',
                                         detail=str(exc)[:300], now=self.now_fn())
             summary.update({
-                'status': 'blocked_verify', 'stop_code': 'access_blocked',
+                'status': 'blocked_verify', 'run_status': 'blocked_verify',
+                'stop_code': 'access_blocked',
                 'page_category': page_cat,
                 'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
                 'scan_id': scan_id,
-                'scan_status': 'blocked_verify' if scan_id else '',
+                'scan_status': actual_scan_status,
                 'needs_human_action': True,
                 'items': ctx.get('items_processed', []),
                 'product_timings': ctx.get('product_timings', []),
@@ -360,7 +453,8 @@ class Runner:
             self.store.record_run_event(run_id, 'shop_identity_failed', outcome='paused',
                                         reason_code='shop_identity', detail=str(exc)[:300],
                                         now=self.now_fn())
-            summary.update({'status': 'paused_owner', 'stop_code': 'shop_identity',
+            summary.update({'status': 'paused_owner', 'run_status': 'paused_owner',
+                            'stop_code': 'shop_identity',
                             'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
                             'counters': self.store.get_counters(run_id),
                             'device_stats': self._metrics_diff(stats_start),
@@ -425,7 +519,7 @@ class Runner:
             except Exception:
                 pass
         summary.update({
-            'status': 'blocked_error', 'stop_code': stop_code,
+            'status': 'blocked_error', 'run_status': 'blocked_error', 'stop_code': stop_code,
             'stop_detail': detail[:500], 'wall_ms': wall_ms,
             'scan_id': scan_id, 'scan_status': scan_status,
             'l1_complete': False, 'l1_status': 'blocked_error',
@@ -469,21 +563,20 @@ class Runner:
             info = self.gate.act_info()
         return info
 
-    def _wait_detail_activity(self, tries: int = 12, interval: float = 0.25):
+    def _wait_detail_activity(self, ctx: dict | None = None, tries: int = 12, interval: float = 0.25):
         """点击列表卡/直连后只读等待详情页出现（不点击、不返回）。
 
-        严格安全边界：首次检测到任何安全验证页或登录页（含 UserLoginActivity）
-        即刻抛出 AccessBlocked 并锁死 SafetyGate，后续零设备动作（禁止 12 秒轮询、
-        禁止返回重试、禁止再次点击）。
+        严格安全边界：首次检测到任何安全验证页、登录页或未知页即刻经 classify_page()
+        抛出 AccessBlocked 并锁死 SafetyGate，后续零设备动作。
         """
         info = self.gate.act_info()
         shop_ticks = 0
         for i in range(max(1, int(tries))):
+            if ctx is not None:
+                info, _ = self._check_page(ctx, info)
+            else:
+                self.gate.check_activity_info(info, allow_selector_activity=False)
             short = info.get('short', '')
-            if is_verify_activity(short):
-                raise AccessBlocked('安全验证页面：' + short)
-            if _is_login_activity(short):
-                raise AccessBlocked('登录页面：' + short)
             if short == 'TTDetailActivity':
                 return info
             if short == 'ShopActivity':
@@ -513,13 +606,10 @@ class Runner:
             return (ctx['products_processed'] >= int(max_products)
                     or self.clock() >= deadline)
 
-        def check_safe_info(info: dict) -> dict:
-            ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
-            if is_verify_activity(info.get('short', '')):
-                raise AccessBlocked('安全验证页面：' + info.get('short', ''))
-            if _is_login_activity(info.get('short', '')):
-                raise AccessBlocked('登录页面：' + info.get('short', ''))
-            return info
+        def check_safe_info(info: dict, *, texts: list[str] | tuple[str, ...] = (),
+                            is_list: bool = False) -> dict:
+            checked, _ = self._check_page(ctx, info, texts=texts, is_list=is_list)
+            return checked
 
         # 1) 尝试原地续扫或重新定位店铺
         scan = store.get_resumable_scan(shop['id']) if resume else None
@@ -527,11 +617,16 @@ class Runner:
         res = None
         if scan:
             try:
-                info = check_safe_info(gate.act_info())
+                info = check_safe_info(gate.act_info(), is_list=True)
                 if info.get('short') == 'ShopActivity':
                     with timing.phase('ocr_list', 'resume anchor OCR'):
                         cand = gate.capture_ocr()
-                    _check_ocr_blocked(cand)
+                    info_after, handled_sel = self._check_ocr_page(ctx, cand, info=info, is_list=True)
+                    if handled_sel:
+                        info = info_after or check_safe_info(gate.act_info(), is_list=True)
+                        with timing.phase('ocr_list', 'resume anchor OCR'):
+                            cand = gate.capture_ocr()
+                        self._check_ocr_page(ctx, cand, info=info, is_list=True)
                     anchor = json.loads(scan.get('anchor_json') or '{}')
                     saved_sig = anchor.get('screen_sig') or ''
                     cur_sig = parsing.list_signature(cand.lines)
@@ -595,8 +690,12 @@ class Runner:
                 if res is None:
                     with timing.phase('ocr_list', 'list screen OCR'):
                         res = gate.capture_ocr()
-                _check_ocr_blocked(res)
-                info = check_safe_info(gate.act_info())
+                _, handled_sel = self._check_ocr_page(ctx, res, is_list=True)
+                if handled_sel:
+                    with timing.phase('ocr_list', 'list screen OCR'):
+                        res = gate.capture_ocr()
+                    self._check_ocr_page(ctx, res, is_list=True)
+                info = check_safe_info(gate.act_info(), texts=_ocr_texts(res), is_list=True)
                 if info.get('short') == 'TTDetailActivity':
                     raise RuntimeError('列表扫描时意外处于详情页')
                 # 先写原始 OCR 证据并提交，再解析
@@ -713,15 +812,20 @@ class Runner:
             advanced_res = None
             before_res = res
             for attempt in range(2):
+                self._check_stop_requested()
                 with timing.phase('navigation', 'list drag-hold scroll'):
                     gate.drag_scroll(540, 1900, 800)
                 timing.counter('list_swipe')
                 self.sleep(0.15)
                 with timing.phase('ocr_list', 'swipe check OCR'):
                     cand = gate.capture_ocr()
-                _check_ocr_blocked(cand)
+                _, handled_sel = self._check_ocr_page(ctx, cand, is_list=True)
+                if handled_sel:
+                    with timing.phase('ocr_list', 'swipe check OCR'):
+                        cand = gate.capture_ocr()
+                    self._check_ocr_page(ctx, cand, is_list=True)
                 timing.counter('list_ocr_after_swipe')
-                check_safe_info(gate.act_info())
+                check_safe_info(gate.act_info(), texts=_ocr_texts(cand), is_list=True)
                 if parsing.list_advanced(before_res.lines, cand.lines, shop):
                     advanced_res = cand
                     break
@@ -762,16 +866,15 @@ class Runner:
         name_ok = False
         joined = ''
         for i in range(8):
-            info = gate.act_info()
+            self._check_stop_requested()
+            info, handled_sel = self._check_page(ctx, gate.act_info())
             short = info.get('short', '')
-            ctx.setdefault('last_context', {})['activity_short'] = short
-            if is_verify_activity(short):
-                raise AccessBlocked('安全验证页面：' + short)
-            if _is_login_activity(short):
-                raise AccessBlocked('登录页面：' + short)
             with timing.phase('ocr_list', 'shop page OCR'):
                 res = gate.capture_ocr()
-            _check_ocr_blocked(res)
+            info_after, handled_ocr = self._check_ocr_page(ctx, res, info=info, is_list=False)
+            if handled_ocr:
+                info = info_after or info
+                continue
             joined = _ocr_joined(res)
             name_ok = util.norm_label(shop['name']) in util.norm_label(joined)
             if short == 'ShopActivity' and name_ok:
@@ -780,6 +883,10 @@ class Runner:
                 with timing.phase('xml_dump', 'shop page ui'):
                     ui = gate.dump_ui()
                 if ui:
+                    info_ui, handled_ui = self._check_page(ctx, info, texts=ui.words())
+                    if handled_ui:
+                        info = info_ui
+                        continue
                     words = ' '.join(ui.words())
                     name_ok = util.norm_label(shop['name']) in util.norm_label(words)
                     if name_ok:
@@ -826,15 +933,13 @@ class Runner:
     def _enter_all_items(self, ctx: dict, shop: dict, timing) -> Any:
         gate = self.gate
         for attempt in range(6):
-            info = gate.act_info()
-            short = info.get('short', '')
-            if is_verify_activity(short):
-                raise AccessBlocked('安全验证页面：' + short)
-            if _is_login_activity(short):
-                raise AccessBlocked('登录页面：' + short)
+            self._check_stop_requested()
+            info, _ = self._check_page(ctx, gate.act_info())
             with timing.phase('ocr_list', 'gate list OCR'):
                 res = gate.capture_ocr()
-            _check_ocr_blocked(res)
+            _, handled_ocr = self._check_ocr_page(ctx, res, info=info)
+            if handled_ocr:
+                continue
             if parsing.is_list_ocr(res.lines):
                 return res
             target = None
@@ -873,13 +978,8 @@ class Runner:
         with timing.phase('ocr_list', 'list screen OCR (gzip raw + crop)'):
             return self.gate.capture_ocr_fast()
 
-    def _list_check_info(self, ctx: dict) -> dict:
-        info = self.gate.act_info()
-        ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
-        if is_verify_activity(info.get('short', '')):
-            raise AccessBlocked('安全验证页面：' + info.get('short', ''))
-        if _is_login_activity(info.get('short', '')):
-            raise AccessBlocked('登录页面：' + info.get('short', ''))
+    def _list_check_info(self, ctx: dict, *, texts: list[str] | tuple[str, ...] = ()) -> dict:
+        info, _ = self._check_page(ctx, self.gate.act_info(), texts=texts, is_list=True)
         return info
 
     def _persist_list_screen(self, *, campaign_id: int, run_id: int, shop_id: int, scan_id: int,
@@ -979,7 +1079,12 @@ class Runner:
                 if info.get('short') == 'ShopActivity':
                     with timing.phase('ocr_list', 'resume anchor OCR'):
                         cand = gate.capture_ocr_fast() if not self.legacy_list_capture else gate.capture_ocr()
-                    _check_ocr_blocked(cand)
+                    info_after, handled_sel = self._check_ocr_page(ctx, cand, info=info, is_list=True)
+                    if handled_sel:
+                        info = info_after or self._list_check_info(ctx)
+                        with timing.phase('ocr_list', 'resume anchor OCR'):
+                            cand = gate.capture_ocr_fast() if not self.legacy_list_capture else gate.capture_ocr()
+                        self._check_ocr_page(ctx, cand, info=info, is_list=True)
                     anchor_saved = json.loads(scan.get('anchor_json') or '{}')
                     saved_sig = anchor_saved.get('screen_sig') or ''
                     cur_sig = parsing.list_signature(cand.lines)
@@ -988,6 +1093,7 @@ class Runner:
                         resumed_in_place = True
                         res = cand
                         ctx['scan_id'] = int(scan['id'])
+                        ctx['last_anchor'] = anchor_saved
                         store.update_scan_resume(scan['id'], run_id=run_id, status='in_progress')
                         timing.counter('scan_resumed_in_place')
                         store.record_run_event(run_id, 'scan_resume', unit_key=f"scan:{scan['id']}",
@@ -1033,11 +1139,16 @@ class Runner:
         prev_end = False
 
         while True:
+            self._check_stop_requested()
             if not current_screen_persisted:
                 if res is None:
                     res = self._list_capture(timing)
-                _check_ocr_blocked(res)
-                info = self._list_check_info(ctx)
+                _, handled_sel = self._check_ocr_page(ctx, res, is_list=True)
+                if handled_sel:
+                    res = self._list_capture(timing)
+                    self._check_ocr_page(ctx, res, is_list=True)
+                    prefetched = None
+                info = self._list_check_info(ctx, texts=_ocr_texts(res))
                 if info.get('short') != 'ShopActivity':
                     raise RuntimeError('列表扫描时页面不在店铺页：' + (info.get('short') or '未知'))
                 if prefetched is not None:
@@ -1055,6 +1166,7 @@ class Runner:
                     screen_no=screen_no, res=res, cards=self._list_only_cards(cards),
                     unrecognized=unrecognized, end_marker=bool(end_marker),
                     signature=signature, raw_lines=self._raw_lines(res), timing=timing)
+                ctx['last_anchor'] = anchor
                 prev_cards = cards
                 prev_end = bool(end_marker)
                 current_screen_persisted = True
@@ -1067,6 +1179,8 @@ class Runner:
                     anchor = {'screen_no': screen_no,
                               'screen_sig': saved.get('screen_sig') or parsing.list_signature(res.lines),
                               'end_marker': prev_end}
+                    ctx['last_anchor'] = anchor
+            self._check_stop_requested()
             if prev_end:
                 return self._finish_list_complete(ctx, scan_id, anchor, scan_started, timing)
             if screen_no >= int(max_screens) or self.clock() >= deadline:
@@ -1079,6 +1193,7 @@ class Runner:
 
             advanced = None
             for attempt in range(2):
+                self._check_stop_requested()
                 if self.legacy_list_capture:
                     # 基线路径：既有 input swipe + 固定静置等待
                     with timing.phase('navigation', 'list swipe'):
@@ -1091,8 +1206,11 @@ class Runner:
                         gate.drag_scroll(540, 1900, 800)
                     timing.counter('list_swipe')
                 cand = self._list_capture(timing)
-                _check_ocr_blocked(cand)
-                self._list_check_info(ctx)
+                _, handled_sel = self._check_ocr_page(ctx, cand, is_list=True)
+                if handled_sel:
+                    cand = self._list_capture(timing)
+                    self._check_ocr_page(ctx, cand, is_list=True)
+                self._list_check_info(ctx, texts=_ocr_texts(cand))
                 with timing.phase('ocr_extract', 'list advance check'):
                     cand_cards, cand_unrec = parsing.extract_list_cards(
                         cand.lines, shop, screen_no=screen_no + 1)
@@ -1117,8 +1235,12 @@ class Runner:
                 # 快速路径只 OCR 列表内容带：末页标记若位于带外，用标准全屏 OCR 确认一次再判定（不降低判定标准）
                 with timing.phase('ocr_list', 'full screen confirm OCR'):
                     full = gate.capture_ocr()
-                _check_ocr_blocked(full)
-                self._list_check_info(ctx)
+                _, handled_sel = self._check_ocr_page(ctx, full, is_list=True)
+                if handled_sel:
+                    with timing.phase('ocr_list', 'full screen confirm OCR'):
+                        full = gate.capture_ocr()
+                    self._check_ocr_page(ctx, full, is_list=True)
+                self._list_check_info(ctx, texts=_ocr_texts(full))
                 if parsing.list_end_marker(full.lines) and not parsing.list_end_marker(res.lines):
                     with timing.phase('ocr_extract', 'extract list cards (end screen)'):
                         end_cards, end_unrec = parsing.extract_list_cards(
@@ -1158,6 +1280,7 @@ class Runner:
         shop = ctx['shop']
         deadline = self.clock() + float(max_seconds)
         for item_id in items:
+            self._check_stop_requested()
             if ctx['products_processed'] >= int(max_products):
                 return {'status': 'completed_slice', 'stop_code': 'slice_limit',
                         'stop_detail': '达到定向商品数量上限', 'scan_id': None}
@@ -1177,10 +1300,11 @@ class Runner:
                         'scan_id': None}
             store.heartbeat_run(run_id, now=self.now_fn(), steps_delta=1,
                                 last_unit_key=f"product:direct:{item_id}")
+            self._check_stop_requested()
         return {'status': 'completed_slice', 'stop_code': 'direct_items_done',
                 'stop_detail': f'定向商品处理完成（{len(items)} 件）', 'scan_id': None}
 
-    def _verify_direct_shop_context(self, ui, shop: dict, timing: TimingRecorder) -> dict | None:
+    def _verify_direct_shop_context(self, ctx: dict, ui, shop: dict, timing: TimingRecorder) -> dict | None:
         """定向详情页：点底部“店铺”按钮进入该商品所属店铺页，核对店铺归属（Intent ID 或店铺页 OCR 配置店铺名）后返回详情。"""
         gate = self.gate
         target = None
@@ -1202,11 +1326,8 @@ class Runner:
         timing.counter('direct_shop_entry')
         self.sleep(0.6)
         info = self._wait_short_activity(('ShopActivity',), tries=10)
+        info, _ = self._check_page(ctx, info)
         short = info.get('short', '')
-        if is_verify_activity(short):
-            raise AccessBlocked('安全验证页面：' + short)
-        if _is_login_activity(short):
-            raise AccessBlocked('登录页面：' + short)
         ids = parsing.parse_shop_intent(info.get('intent', ''))
         seller_ok = bool(shop.get('seller_id') and ids.get('seller_id')
                          and str(ids['seller_id']) == str(shop['seller_id']))
@@ -1217,7 +1338,7 @@ class Runner:
             try:
                 with timing.phase('ocr_list', 'direct shop page OCR'):
                     sres = gate.capture_ocr()
-                _check_ocr_blocked(sres)
+                self._check_ocr_page(ctx, sres, info=info, is_list=False)
                 target_norm = util.norm_label(shop.get('name', ''))
                 name_seen = bool(target_norm and target_norm in util.norm_label(_ocr_joined(sres)))
             except AccessBlocked:
@@ -1306,12 +1427,8 @@ class Runner:
         intent: dict = {}
         t0 = self.clock()
         for attempt in range(2):
-            info = gate.act_info()
+            info, _ = self._check_page(ctx, gate.act_info())
             short = info.get('short', '')
-            if is_verify_activity(short):
-                raise AccessBlocked('安全验证页面：' + short)
-            if _is_login_activity(short):
-                raise AccessBlocked('登录页面：' + short + '（点击前已停留在登录页，停止设备动作）')
             if not direct and short != 'ShopActivity':
                 # 不在店铺列表时绝不再按列表坐标盲点；仅有限返回后由下一次受限尝试处理
                 store.record_run_event(run_id, 'detail_open_attempt', unit_key=unit_key,
@@ -1338,10 +1455,7 @@ class Runner:
                     gate.tap(int(card.get('tap_x') or 0), int(card.get('tap_y') or 0))
                 timing.counter('detail_open_attempt')
             self.sleep(0.35)
-            info = self._wait_detail_activity()
-            ctx.setdefault('last_context', {})['activity_short'] = info.get('short', '')
-            if is_verify_activity(info.get('short', '')):
-                raise AccessBlocked('安全验证页面：' + info.get('short', ''))
+            info = self._wait_detail_activity(ctx)
             if info.get('short') != 'TTDetailActivity':
                 store.record_run_event(run_id, 'detail_open_attempt', unit_key=unit_key,
                                        outcome='failed', reason_code='not_detail_activity',
@@ -1370,7 +1484,9 @@ class Runner:
                 except Exception:
                     pass
                 continue
-            words = ' '.join(ui.words())
+            ui_words = ui.words()
+            info, _ = self._check_page(ctx, info, texts=ui_words)
+            words = ' '.join(ui_words)
             if BLOCK_RE.search(words):
                 m = BLOCK_RE.search(words)
                 raise AccessBlocked(m.group(0) if m else '验证页面关键字')
@@ -1407,7 +1523,7 @@ class Runner:
         if direct and (not intent.get('seller_id') or not intent.get('title')):
             # 直连 Intent 缺少 list 卡片附带的 title/pic_path：从详情页底部“店铺”按钮进入该商品所属店铺页，
             # 以店铺 Intent 的 shopId/sellerId 或店铺页配置店铺名核对后再返回详情（不伪造 Intent 参数）。
-            verified = self._verify_direct_shop_context(ui, shop, timing)
+            verified = self._verify_direct_shop_context(ctx, ui, shop, timing)
             if verified:
                 direct_identity = verified.get('evidence')
                 direct_shop_verified = bool(verified.get('shop_verified'))
@@ -1709,19 +1825,17 @@ class Runner:
         gate = self.gate
         last_error = ''
         for attempt in range(4):
-            info = gate.act_info()
+            info, _ = self._check_page(ctx, gate.act_info())
             short = info.get('short', '')
-            ctx.setdefault('last_context', {})['activity_short'] = short
-            if is_verify_activity(short):
-                raise AccessBlocked('安全验证页面：' + short)
-            if _is_login_activity(short):
-                raise AccessBlocked('登录页面：' + short)
             if short == 'ShopActivity':
                 res = None
                 try:
                     with timing.phase('ocr_list', 'return list OCR'):
                         res = gate.capture_ocr()
-                    _check_ocr_blocked(res)
+                    info_after, handled_ocr = self._check_ocr_page(ctx, res, info=info)
+                    if handled_ocr:
+                        info = info_after or info
+                        continue
                 except AccessBlocked:
                     raise
                 except Exception as exc:

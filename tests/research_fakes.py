@@ -163,7 +163,7 @@ class FakeDevice:
         self.clock = clock or FakeClock()
         self.block_on = set(block_on or set())
         self.block_keyword_next = block_keyword_next
-        self.state = 'closed'
+        self.state = 'shop'
         self.page = 0
         self.current: int | None = None
         self.panel_open = False

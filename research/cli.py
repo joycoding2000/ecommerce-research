@@ -222,10 +222,14 @@ def verify_store(store: Store, evidence: EvidenceStore) -> list[str]:
                 continue
             if not evidence.verify_file(ev):
                 issues.append(f"截图文件/哈希不一致：evidence_id={sid}")
-    # 所有带截图的证据文件校验
+    # 所有带截图的证据文件校验 + 结构化 JSON 证据哈希校验（兼容旧库空 sha256）
     for ev in store.list_evidence():
-        if ev['file_path'] and not evidence.verify_file(ev):
-            issues.append(f"证据文件缺失或哈希不符：evidence_id={ev['id']} {ev['file_path']}")
+        if ev['file_path']:
+            if not evidence.verify_file(ev):
+                issues.append(f"证据文件缺失或哈希不符：evidence_id={ev['id']} {ev['file_path']}")
+        elif ev.get('sha256') and ev.get('payload_json') is not None:
+            if util.sha256_text(str(ev['payload_json'])) != str(ev['sha256']):
+                issues.append(f"结构化证据哈希不符：evidence_id={ev['id']} {ev['kind']}")
     # 样本不得声明 sellable_total / full coverage
     for row in store.db.execute(
             "SELECT * FROM product_sku_coverage WHERE scope='representative_sample' AND sellable_total IS NOT NULL"):

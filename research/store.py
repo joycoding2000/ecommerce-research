@@ -1988,7 +1988,8 @@ class Store:
                    o.fields_unknown_json, o.evidence_id, o.notes,
                    p.id AS product_id, p.item_id, p.seller_id AS product_seller_id,
                    s.slot AS shop_slot, s.name AS shop_name, s.shop_id, s.seller_id AS shop_seller_id,
-                   e.sha256 AS evidence_sha256, e.kind AS evidence_kind
+                   e.sha256 AS evidence_sha256, e.kind AS evidence_kind,
+                   e.payload_json AS evidence_payload_json
             FROM product_observations o
             JOIN products p ON p.id = o.product_id
             JOIN shops s ON s.id = p.shop_id
@@ -2012,14 +2013,30 @@ class Store:
             except Exception:
                 discounts = []
             try:
-                conditions = json.loads(row.get('price_conditions_json') or '[]')
+                stored_conditions = json.loads(row.get('price_conditions_json') or '[]')
             except Exception:
-                conditions = []
-            if not conditions:
-                conditions = [c.get('label', '') for c in prices if c.get('conditional')]
-                for d in discounts:
-                    if d and d not in conditions:
-                        conditions.append(d)
+                stored_conditions = []
+            conditions: list[str] = []
+            if p_status == 'conditional':
+                disp_label = str(row.get('display_price_label') or '').strip()
+                if disp_label and disp_label not in conditions:
+                    conditions.append(disp_label)
+            for c in prices:
+                if isinstance(c, dict) and c.get('conditional'):
+                    lab = str(c.get('label') or '').strip()
+                    if lab and lab not in conditions:
+                        conditions.append(lab)
+            for item in stored_conditions:
+                text = str(item or '').strip()
+                if text and text not in conditions:
+                    conditions.append(text)
+            for d in discounts:
+                text = str(d or '').strip()
+                if text and text not in conditions:
+                    conditions.append(text)
+            ev_sha = str(row.get('evidence_sha256') or '').strip()
+            if not ev_sha and row.get('evidence_payload_json'):
+                ev_sha = util.sha256_text(str(row['evidence_payload_json']))
             try:
                 unknowns = json.loads(row.get('fields_unknown_json') or '[]')
             except Exception:
@@ -2056,7 +2073,7 @@ class Store:
                 'fields_unknown': unknowns,
                 'evidence_id': row.get('evidence_id'),
                 'evidence_kind': row.get('evidence_kind') or '',
-                'evidence_sha256': row.get('evidence_sha256') or '',
+                'evidence_sha256': ev_sha,
                 'notes': notes,
             })
         return out

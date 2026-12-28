@@ -98,11 +98,14 @@ class EvidenceStore:
                     product_id: int | None = None, note: str = '',
                     collected_at: str | None = None, truncated: bool = False) -> int:
         clean, cut = sanitize_payload(payload or {})
+        canonical_bytes = json.dumps(clean, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        digest = util.sha256_bytes(canonical_bytes)
         return self.store.insert_evidence(
             kind=kind, source=source, campaign_id=campaign_id, run_id=run_id,
             shop_id=shop_id, product_id=product_id, payload=clean,
             collected_at=collected_at or util.now_iso(), truncated=bool(truncated or cut),
-            note=note, file_path='', sha256='', byte_size=0, width=None, height=None,
+            note=note, file_path='', sha256=digest, byte_size=len(canonical_bytes),
+            width=None, height=None,
         )
 
     def record_region_screenshot(self, kind: str, png: bytes, *, region: dict[str, Any],
