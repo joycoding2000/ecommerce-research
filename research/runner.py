@@ -436,8 +436,9 @@ class Runner:
         # 3) 列表逐屏循环
         while True:
             if not current_screen_persisted:
-                with timing.phase('ocr_list', 'list screen OCR'):
-                    res = gate.capture_ocr()
+                if res is None:
+                    with timing.phase('ocr_list', 'list screen OCR'):
+                        res = gate.capture_ocr()
                 _check_ocr_blocked(res)
                 info = check_safe_info(gate.act_info())
                 if info.get('short') == 'TTDetailActivity':
@@ -1323,7 +1324,7 @@ class Runner:
             'sales_raw': detail['sales_raw'], 'review_entry_raw': detail['review_entry_raw'],
             'attributes': detail['attributes'], 'discounts': detail['discounts'],
         }.items() if not v]
-        if detail.get('display_price_status') != 'ok':
+        if detail.get('display_price_status') not in ('ok', 'conditional'):
             fields_unknown.append('display_price')
         fields = {
             'title_full': detail['title_full'],

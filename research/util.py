@@ -91,8 +91,10 @@ def attrs_to_text(attrs: list[dict[str, str]]) -> str:
 DISCOUNT_LABELS = ('限时补贴后', '补贴后', '预估到手价', '预计到手价', '券后价', '券后',
                    '到手价', '活动价', '折后价', '特价', '秒杀价', '优惠后', '折后')
 NORMAL_LABELS = ('正常销售价', '销售价', '售价')
+CONDITIONAL_LABELS = ('店铺入会后', '入会后价', '入会后', '入会价', '店铺会员价',
+                      '会员专享价', '会员价', '新人专享价', '新人价')
 PRE_LABELS = ('优惠前起', '优惠前', '原价', '划线价', '参考价')
-ALL_LABELS = tuple(sorted(set(DISCOUNT_LABELS + NORMAL_LABELS + PRE_LABELS),
+ALL_LABELS = tuple(sorted(set(DISCOUNT_LABELS + NORMAL_LABELS + CONDITIONAL_LABELS + PRE_LABELS),
                           key=len, reverse=True))
 
 PRICE_ENTRY_RE = re.compile(
@@ -109,6 +111,8 @@ def price_type_for_label(label: str) -> str:
     lab = str(label or '')
     if any(lab.startswith(x) for x in PRE_LABELS) or '优惠前' in lab or '原价' in lab:
         return 'pre'
+    if any(x in lab for x in CONDITIONAL_LABELS):
+        return 'conditional'
     if any(x in lab for x in DISCOUNT_LABELS):
         return 'discount'
     if any(x in lab for x in NORMAL_LABELS):
@@ -151,9 +155,11 @@ def extract_price_entries(texts: list[str] | str, *, include_zero: bool = False)
                 continue
             if re.match(r'^\s*(?:满|减|元无门槛)', after):
                 continue
+            ptype = price_type_for_label(label)
             entry = {
                 'label': label,
-                'price_type': price_type_for_label(label),
+                'price_type': ptype,
+                'conditional': bool(ptype == 'conditional'),
                 'cents': cents,
                 'text': raw,
                 'starting': starting,
@@ -183,7 +189,11 @@ def parse_list_price_line(text: str) -> dict[str, Any] | None:
     if cents <= 0:
         return None
     c = compact(norm)
-    if '券后' in c:
+    if '入会' in c:
+        label = '入会价'
+    elif '会员价' in c or '会员专享' in c:
+        label = '会员价'
+    elif '券后' in c:
         label = '券后价'
     elif '到手' in c or '预估' in c or '预计' in c:
         label = '到手价'

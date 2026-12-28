@@ -165,6 +165,107 @@ class TestIssue113SafetyAndSemantics(unittest.TestCase):
         finally:
             store.close()
 
+    def test_conditional_membership_price_separated_from_unconditional_and_pre(self):
+        """复现 #113 现场真机证据（店铺入会后￥XXXX优惠前￥YYYY）的条件价独立语义。"""
+        shop = {'name': '龙牙官方旗舰店', 'brand_target': '龙牙', 'brand_policy': 'official',
+                'shop_id': '103989379', 'seller_id': '1689313950'}
+        title = '二代龙牙隐炽夹克鹅绒羽绒服冬季保暖防风防寒外套长袖加厚'
+        ui = parse_ui(hierarchy(
+            node_xml(desc='店铺入会后￥1094优惠前￥1349', bounds=(46, 1670, 841, 1751)),
+            node_xml(desc='已售 1000+', bounds=(853, 1699, 1034, 1745)),
+            node_xml(desc='限时立减250元', bounds=(466, 1769, 709, 1815)),
+            node_xml(text=title, bounds=(40, 1820, 1040, 1940)),
+        ))
+        detail = parsing.parse_detail(
+            ui, {'item_id': '661268345934', 'title': title, 'title_decoded_once': title,
+                 'seller_id': '1689313950', 'price': '1094.00'},
+            {'title_raw': '二代龙牙隐炽夹克鹅绒羽'}, shop)
+        self.assertEqual(detail['identity_status'], 'verified')
+        self.assertEqual(detail['display_price_status'], 'conditional')
+        self.assertEqual(detail['display_price_reason'], 'unique_conditional_candidate')
+        self.assertEqual(detail['display_price_cents'], 109400)
+        self.assertEqual(detail['display_price_label'], '店铺入会后')
+        self.assertFalse(detail['display_price_conflict'])
+        # 同时保留优惠前原价与条件价条目，且明确标记 conditional=True
+        types = {(p['label'], p['price_type'], p['cents'], p['conditional']) for p in detail['prices']}
+        self.assertIn(('店铺入会后', 'conditional', 109400, True), types)
+        self.assertIn(('优惠前', 'pre', 134900, False), types)
+        # 优惠前起价不应污染条件价
+        ui_start = parse_ui(hierarchy(
+            node_xml(desc='店铺入会后￥1394优惠前￥1749起', bounds=(46, 1631, 907, 1712)),
+            node_xml(desc='已售 16', bounds=(919, 1660, 1034, 1706)),
+            node_xml(text=title, bounds=(40, 1820, 1040, 1940)),
+        ))
+        d_start = parsing.parse_detail(
+            ui_start, {'item_id': '1103315719272', 'title': title, 'title_decoded_once': title,
+                       'seller_id': '1689313950'}, {'title_raw': '二代龙牙隐炽夹克鹅绒羽'}, shop)
+        self.assertEqual(d_start['display_price_status'], 'conditional')
+        self.assertEqual(d_start['display_price_cents'], 139400)
+        # 若同时有无条件优惠后价，优先无条件价，不被条件价覆盖
+        ui_both = parse_ui(hierarchy(
+            node_xml(desc='优惠后￥1199 店铺入会后￥1094 优惠前￥1349', bounds=(46, 1670, 900, 1751)),
+            node_xml(desc='已售 1000+', bounds=(853, 1699, 1034, 1745)),
+            node_xml(text=title, bounds=(40, 1820, 1040, 1940)),
+        ))
+        d_both = parsing.parse_detail(
+            ui_both, {'item_id': '661268345934', 'title': title, 'title_decoded_once': title,
+                      'seller_id': '1689313950'}, {'title_raw': '二代龙牙隐炽夹克鹅绒羽'}, shop)
+        self.assertEqual(d_both['display_price_status'], 'ok')
+        self.assertEqual(d_both['display_price_cents'], 119900)
+        self.assertEqual(d_both['display_price_label'], '优惠后')
+        # 列表卡“入会价”标签保留
+        lp = util.parse_list_price_line('¥1094入会价已售1000+')
+        self.assertIsNotNone(lp)
+        self.assertEqual(lp['label'], '入会价')
+        self.assertEqual(lp['cents'], 109400)
+
+    def test_wait_detail_ui_retries_when_only_bottom_bar_loaded_without_price(self):
+        """复现 #113 EV3：仅出现底部“加入购物车”而价格/销量未渲染时有限重读，等到价格出现再返回。"""
+        dev = AdbDevice.__new__(AdbDevice)
+        dev.counters = {'act_info': 0, 'dump_ui': 0, 'capture_ocr': 0, 'screencap': 0,
+                        'tap': 0, 'swipe': 0, 'drag_scroll': 0, 'back': 0, 'start_url': 0,
+                        'region_png': 0, 'gallery_tap': 0, 'fast_capture': 0, 'fast_fallback': 0}
+        ui_partial = parse_ui(hierarchy(
+            node_xml(text='商品图片', bounds=(0, 0, 1080, 1080)),
+            node_xml(text='加入购物车', bounds=(500, 2200, 800, 2320)),
+        ))
+        ui_ready = parse_ui(hierarchy(
+            node_xml(desc='店铺入会后￥724优惠前￥929', bounds=(46, 1670, 841, 1751)),
+            node_xml(desc='已售 800+', bounds=(853, 1699, 1034, 1745)),
+            node_xml(text='加入购物车', bounds=(500, 2200, 800, 2320)),
+        ))
+        dumps = [ui_partial, ui_ready]
+        dump_calls = [0]
+
+        dev.act_info = lambda: {'package': 'com.taobao.taobao', 'short': 'TTDetailActivity', 'intent': ''}  # type: ignore[method-assign]
+
+        def fake_dump(attempts=1):
+            idx = min(dump_calls[0], len(dumps) - 1)
+            dump_calls[0] += 1
+            return dumps[idx]
+
+        dev.dump_ui = fake_dump  # type: ignore[method-assign]
+        res = dev.wait_detail_ui(timeout=5.0)
+        self.assertIs(res, ui_ready)
+        self.assertEqual(dump_calls[0], 2)
+
+    def test_run_impl_reuses_list_ocr_without_double_capture_per_screen(self):
+        """#113 效率去重：_run_impl 复用已采集的列表屏 OCR，不对同一静止屏重复截屏 OCR。"""
+        p1 = simple_product('940000000011', '龙牙软壳测试甲防风外套男', colors=('黑色',), sizes=('M',))
+        p2 = simple_product('940000000012', '龙牙软壳测试乙保暖棉服男', colors=('黑色',), sizes=('M',))
+        store, cid, device, evidence, clock, _shop = self._env(FakeDevice, [p1, p2])
+        try:
+            r = Runner(store, evidence, device, clock=clock, now_fn=util.now_iso,
+                       sleep_fn=lambda s: None, stale_after_seconds=180.0)
+            res = r.run(cid, 0, max_products=5, max_seconds=600, mode='l1_only')
+            self.assertEqual(res['stop_code'], 'list_completed')
+            # 1 screen total: shop_ocr(1) + enter_all_items(1) + return_to_list(2) = 4 (不再有额外重复 list screen OCR)
+            ocr_notes = [row['note'] for row in store.db.execute(
+                "SELECT note FROM timing_events WHERE phase='ocr_list'")]
+            self.assertNotIn('list screen OCR', ocr_notes)
+        finally:
+            store.close()
+
 
 if __name__ == '__main__':
     unittest.main()

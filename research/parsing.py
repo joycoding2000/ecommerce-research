@@ -599,6 +599,7 @@ def extract_detail_price_candidates(ui_or_nodes, *, title_bounds=None,
                 cand = {
                     'label': e.get('label', ''),
                     'price_type': e.get('price_type', ''),
+                    'conditional': bool(e.get('conditional') or e.get('price_type') == 'conditional'),
                     'cents': int(e.get('cents') or 0),
                     'text': e.get('text', ''),
                     'starting': bool(e.get('starting')),
@@ -625,7 +626,7 @@ def extract_detail_price_candidates(ui_or_nodes, *, title_bounds=None,
 
 
 def _price_candidate_sort_key(c: dict[str, Any]) -> tuple:
-    type_rank = {'pre': 0, 'discount': 1, 'normal': 2}.get(c.get('price_type', ''), 3)
+    type_rank = {'pre': 0, 'discount': 1, 'normal': 2, 'conditional': 3}.get(c.get('price_type', ''), 4)
     return (1 if c.get('excluded') else 0, type_rank, int(c.get('cents') or 0),
             str(c.get('label', '')), str(c.get('text', '')),
             bool(c.get('starting')), bool(c.get('range')),
@@ -652,7 +653,8 @@ def _pick_price_group(entries: list[dict[str, Any]], kind: str) -> dict[str, Any
                     'reason': 'mixed_price_forms_conflict',
                     'conflict': True,
                     'candidate_values': sorted(set(values) | other_values)}
-        order = util.DISCOUNT_LABELS if kind == 'discount' else util.NORMAL_LABELS
+        order = (util.DISCOUNT_LABELS if kind == 'discount'
+                 else (util.CONDITIONAL_LABELS if kind == 'conditional' else util.NORMAL_LABELS))
 
         def _label_pref(e: dict[str, Any]):
             lab = str(e.get('label', ''))
@@ -661,7 +663,8 @@ def _pick_price_group(entries: list[dict[str, Any]], kind: str) -> dict[str, Any
 
         best = min(complete, key=_label_pref)
         return {'cents': int(best['cents']), 'label': str(best['label']),
-                'status': 'ok', 'reason': f'unique_{kind}_candidate',
+                'status': 'conditional' if kind == 'conditional' else 'ok',
+                'reason': f'unique_{kind}_candidate',
                 'conflict': False, 'candidate_values': values}
     if other_forms:
         ranged = [e for e in other_forms if e.get('range')]
@@ -678,18 +681,21 @@ def _pick_price_group(entries: list[dict[str, Any]], kind: str) -> dict[str, Any
 
 
 def select_detail_display_price(candidates: list[dict[str, Any]]) -> dict[str, Any]:
-    """确定性主价选择：冲突/未知/0/起价/区间分开表示，保留候选与原因。"""
+    """确定性主价选择：优惠后/正常价/条件价/冲突/未知/0/起价/区间分开表示，保留候选与原因。"""
     main = [c for c in candidates if not c.get('excluded')]
     discounts = [c for c in main if c.get('price_type') == 'discount']
     normals = [c for c in main if c.get('price_type') == 'normal']
+    conditionals = [c for c in main if c.get('price_type') == 'conditional']
     pre = [c for c in main if c.get('price_type') == 'pre']
     picked = _pick_price_group(discounts, 'discount')
     if picked is None:
         picked = _pick_price_group(normals, 'normal')
+    if picked is None:
+        picked = _pick_price_group(conditionals, 'conditional')
     if picked is not None:
         return picked
     zeros = [c for c in main
-             if c.get('price_type') in ('discount', 'normal') and int(c.get('cents') or 0) == 0]
+             if c.get('price_type') in ('discount', 'normal', 'conditional') and int(c.get('cents') or 0) == 0]
     if zeros:
         zero_best = min(zeros, key=lambda e: (str(e.get('label', '')), str(e.get('text', ''))))
         return {'cents': 0, 'label': str(zero_best.get('label', '')), 'status': 'zero',
@@ -770,7 +776,7 @@ def collect_detail_evidence(ui, intent: dict, card: dict | None, shop: dict) -> 
                 and not re.search(r'优惠|立减|满\d+减|已售|评价|评论', stripped)):
             add(title_nodes, n, 80)
             title_candidates.append(stripped)
-        if re.search(r'[¥￥]|优惠后|优惠前|补贴后|券后|到手价|立减|满\d+减|折扣|预计到手', joined):
+        if re.search(r'[¥￥]|优惠后|优惠前|补贴后|券后|到手价|立减|满\d+减|折扣|预计到手|入会后|入会价|会员价', joined):
             add(price_nodes, n, 120)
         if re.search(r'已售|全网热销|月销|已卖|销量|人付款', joined):
             add(sales_nodes, n, 40)
@@ -944,22 +950,22 @@ def parse_detail(ui, intent: dict, card: dict | None, shop: dict, *, direct: boo
                 })
         prices.sort(key=_price_candidate_sort_key)
     display = select_detail_display_price(prices)
-    if display.get('status') == 'ok':
+    if display.get('status') in ('ok', 'conditional'):
         for c in prices:
             if (not c.get('excluded') and c.get('label') == display.get('label')
                     and int(c.get('cents') or 0) == int(display.get('cents') or 0)
                     and not c.get('starting') and not c.get('range')
-                    and c.get('price_type') in ('discount', 'normal')):
+                    and c.get('price_type') in ('discount', 'normal', 'conditional')):
                 c['main_candidate'] = True
     elif display.get('status') in ('starting', 'range'):
         for c in prices:
-            if (not c.get('excluded') and c.get('price_type') in ('discount', 'normal')
+            if (not c.get('excluded') and c.get('price_type') in ('discount', 'normal', 'conditional')
                     and (c.get('starting') or c.get('range'))
                     and int(c.get('cents') or 0) in set(display.get('candidate_values') or [])):
                 c['main_candidate'] = True
     elif display.get('status') == 'zero':
         for c in prices:
-            if (not c.get('excluded') and c.get('price_type') in ('discount', 'normal')
+            if (not c.get('excluded') and c.get('price_type') in ('discount', 'normal', 'conditional')
                     and int(c.get('cents') or 0) == 0):
                 c['main_candidate'] = True
     review_entry = ''

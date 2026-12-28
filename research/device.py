@@ -381,11 +381,17 @@ class AdbDevice:
         return True
 
     def wait_detail_ui(self, timeout: float = 22.0) -> UI | None:
-        """进入详情页后等待并取得可读 UI；视频页先切“图集”静态图以缩短 dump。"""
+        """进入详情页后等待并取得可读 UI；视频页先切“图集”静态图以缩短 dump。
+
+        仅出现底部按钮（加入购物车/领券购买）而价格/销量区尚未渲染时，有限等待最多 3 轮，
+        避免在主价区域为空时过早返回半加载 XML。
+        """
         deadline = time.monotonic() + max(3.0, float(timeout))
         last: UI | None = None
         tried_gallery = False
-        first = True
+        partial_polls = 0
+        primary_tokens = ('¥', '￥', '优惠后', '店铺入会后', '入会价', '优惠前',
+                          '已售', '全网热销', '月销')
         while time.monotonic() < deadline:
             info = self.act_info()
             short = info.get('short', '')
@@ -404,14 +410,19 @@ class AdbDevice:
                         m = BLOCK_RE.search(joined)
                         raise AccessBlocked(m.group(0) if m else '页面验证关键字')
                     last = ui
-                    if any(k in joined for k in ('加入购物车', '领券购买', '优惠后', '已售', '¥', '￥')):
+                    if any(k in joined for k in primary_tokens):
                         return ui
+                    if any(k in joined for k in ('加入购物车', '领券购买')):
+                        partial_polls += 1
+                        if partial_polls >= 3:
+                            return ui
+                        time.sleep(0.35)
+                        continue
             else:
                 if not tried_gallery:
                     tried_gallery = True
                     self._tap_static_gallery_if_any()
                 time.sleep(0.5)
-            first = False
         return last
 
     def collect_detail_extras(self, max_swipes: int = 2) -> dict:
