@@ -1,0 +1,170 @@
+"""Issue #113 定向离线安全与语义反例回归：
+
+1. 启动 preflight 即处于 UserLoginActivity 时，必须在 start_url / capture_ocr / tap 之前即刻阻断。
+2. wait_detail_ui 遇到 UserLoginActivity 时必须立刻抛 AccessBlocked（禁止返回 None 触发 back/重试）。
+3. 淘宝账号选择/一键登录/短信登录 OCR 文本必须立刻触发 AccessBlocked。
+4. 标题容错（titles_compatible）绝不能取代真实 item_id 与 seller_id 核验。
+5. L1-only 仅跳过非核心 extras 滚动，核心展示价/销量/优惠/标题截图证据必须完整保留。
+"""
+from __future__ import annotations
+
+import tempfile
+import unittest
+
+from ui import AccessBlocked, BLOCK_RE, hierarchy, node_xml, parse_ui
+from research import cli, parsing, util
+from research.device import AdbDevice, SafetyGate, is_blocked_activity, is_login_activity
+from research.evidence import EvidenceStore
+from research.runner import Runner
+from research.store import Store
+from tests.research_fakes import FakeClock, FakeDevice, FakeShop
+from tests.test_research_runner import simple_product
+
+
+class TestIssue113SafetyAndSemantics(unittest.TestCase):
+    def _env(self, device_cls, products, **kw):
+        shop = FakeShop()
+        store = Store.connect(':memory:')
+        cid = store.create_campaign('Issue113 安全反例')
+        store.upsert_shop(0, shop.name, shop.url, shop.brand_target, relation=shop.relation,
+                          brand_policy=shop.brand_policy, shop_id=shop.shop_id,
+                          seller_id=shop.seller_id)
+        clock = FakeClock()
+        device = device_cls(shop, products, clock=clock, **kw)
+        evidence = EvidenceStore(store, tempfile.mkdtemp(prefix='issue113-ev-'))
+        return store, cid, device, evidence, clock, shop
+
+    def test_preflight_on_login_activity_blocks_before_start_url_or_ocr(self):
+        p = simple_product('940000000001', '龙牙战术软壳外套男防风', colors=('黑色',), sizes=('M',))
+
+        class _AlreadyLoginDevice(FakeDevice):
+            def act_info(self):
+                self._rec('act_info', 'UserLoginActivity')
+                return {'package': 'com.taobao.taobao',
+                        'activity': 'com.ali.user.mobile.login.ui.UserLoginActivity',
+                        'short': 'UserLoginActivity', 'intent': ''}
+
+        store, cid, device, evidence, clock, _shop = self._env(_AlreadyLoginDevice, [p])
+        try:
+            r = Runner(store, evidence, device, clock=clock, now_fn=util.now_iso,
+                       sleep_fn=lambda s: None, stale_after_seconds=180.0)
+            res = r.run(cid, 0, max_products=5, max_seconds=600, mode='l1_only')
+            self.assertEqual(res['status'], 'blocked_verify')
+            self.assertEqual(res['stop_code'], 'access_blocked')
+            self.assertTrue(r.gate.blocked)
+            self.assertEqual(r.gate.post_block_calls, 0)
+            names = [c[0] for c in device.calls]
+            self.assertEqual(names, ['preflight_check', 'act_info'])
+            self.assertNotIn('start_url', names)
+            self.assertNotIn('capture_ocr', names)
+            self.assertNotIn('tap', names)
+            self.assertNotIn('back', names)
+        finally:
+            store.close()
+
+    def test_adb_preflight_and_wait_detail_ui_block_on_user_login_activity(self):
+        dev = AdbDevice.__new__(AdbDevice)
+        dev.counters = {'act_info': 0, 'dump_ui': 0, 'capture_ocr': 0, 'screencap': 0,
+                        'tap': 0, 'swipe': 0, 'drag_scroll': 0, 'back': 0, 'start_url': 0,
+                        'region_png': 0, 'gallery_tap': 0, 'fast_capture': 0, 'fast_fallback': 0}
+        calls = []
+
+        def fake_act_info():
+            calls.append('act_info')
+            return {'package': 'com.taobao.taobao',
+                    'activity': 'com.ali.user.mobile.login.ui.UserLoginActivity',
+                    'short': 'UserLoginActivity', 'intent': ''}
+
+        def fake_capture_ocr():
+            calls.append('capture_ocr')
+            raise AssertionError('preflight 不得在登录页后执行 capture_ocr')
+
+        dev.act_info = fake_act_info  # type: ignore[method-assign]
+        dev.capture_ocr = fake_capture_ocr  # type: ignore[method-assign]
+
+        with self.assertRaises(AccessBlocked):
+            dev.preflight_check()
+        self.assertEqual(calls, ['act_info'])
+
+        calls.clear()
+        with self.assertRaises(AccessBlocked):
+            dev.wait_detail_ui(timeout=5.0)
+        self.assertEqual(calls, ['act_info'])
+
+    def test_login_activity_and_login_ocr_regex_detection(self):
+        self.assertTrue(is_login_activity('UserLoginActivity'))
+        self.assertTrue(is_login_activity('AlibcLoginActivity'))
+        self.assertTrue(is_login_activity('AccountLoginActivity'))
+        self.assertTrue(is_blocked_activity('UserLoginActivity'))
+        self.assertFalse(is_blocked_activity('ShopActivity'))
+        self.assertFalse(is_blocked_activity('TTDetailActivity'))
+        for text in ('本机号码一键登录', '切换账号', '短信验证码登录', '密码登录', '选择登录账号'):
+            self.assertIsNotNone(BLOCK_RE.search(text), msg=f'未命中登录文案：{text}')
+        for normal in ('龙牙官方旗舰店 优惠后 ¥449 已售 1000+ 官方立减100元',):
+            self.assertIsNone(BLOCK_RE.search(normal), msg=f'正常商品文案误命中：{normal}')
+
+    def test_titles_compatible_cannot_bypass_missing_item_id_or_wrong_seller(self):
+        shop = {'name': '龙牙官方旗舰店', 'brand_target': '龙牙', 'brand_policy': 'official',
+                'shop_id': '103989379', 'seller_id': '1689313950'}
+        full = '龙牙战之火狼PRO战术连帽棉服保暖夹克外套男士休闲拉链棉衣'
+        card = {'title_raw': '龙牙之火狼PRO战术连帽棉服'}
+        ui = parse_ui(hierarchy(
+            node_xml(text=full, bounds=(40, 1200, 1040, 1320)),
+            node_xml(text='优惠后 ¥1099', bounds=(40, 1080, 480, 1160)),
+            node_xml(text='已售 100+', bounds=(720, 1080, 1020, 1150)),
+        ))
+        # 1) 标题兼容但缺少 item_id -> 绝不能 verified
+        d_no_id = parsing.parse_detail(
+            ui, {'item_id': '', 'title': full, 'title_decoded_once': full, 'seller_id': '1689313950'},
+            card, shop)
+        self.assertEqual(d_no_id['identity_status'], 'pending')
+        self.assertTrue(d_no_id['title_matches_list'])
+
+        # 2) 标题兼容且有 item_id，但 seller_id 跨店不匹配 -> 必须 conflict
+        d_wrong_seller = parsing.parse_detail(
+            ui, {'item_id': '1096804608283', 'title': full, 'title_decoded_once': full,
+                 'seller_id': '9999999999'},
+            card, shop)
+        self.assertEqual(d_wrong_seller['identity_status'], 'conflict')
+
+        # 3) 标题兼容且 item_id + seller_id 一致 -> verified
+        d_ok = parsing.parse_detail(
+            ui, {'item_id': '1096804608283', 'title': full, 'title_decoded_once': full,
+                 'seller_id': '1689313950'},
+            card, shop)
+        self.assertEqual(d_ok['identity_status'], 'verified')
+
+    def test_l1_only_keeps_core_fields_and_evidence_while_skipping_extras(self):
+        p = simple_product('940000000002', '龙牙二代隐炽夹克鹅绒羽绒服男防风', colors=('黑色',), sizes=('M',))
+
+        class _ExtrasSpyDevice(FakeDevice):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.extras_calls = 0
+
+            def collect_detail_extras(self, max_swipes: int = 2):
+                self.extras_calls += 1
+                raise AssertionError('l1_only 不应调用 collect_detail_extras')
+
+        store, cid, device, evidence, clock, _shop = self._env(_ExtrasSpyDevice, [p])
+        try:
+            r = Runner(store, evidence, device, clock=clock, now_fn=util.now_iso,
+                       sleep_fn=lambda s: None, stale_after_seconds=180.0)
+            res = r.run(cid, 0, max_products=5, max_seconds=600, mode='l1_only')
+            self.assertEqual(res['stop_code'], 'list_completed')
+            self.assertEqual(device.extras_calls, 0)
+            self.assertEqual(len(res['items']), 1)
+            item = res['items'][0]
+            self.assertEqual(item['item_id'], '940000000002')
+            self.assertEqual(item['identity_status'], 'verified')
+            self.assertEqual(item['display_price_status'], 'ok')
+            self.assertGreater(item['display_price_cents'], 0)
+            self.assertTrue(item['sales_raw'])
+            self.assertIsNotNone(item['title_screenshot_evidence_id'])
+            self.assertEqual(cli.verify_store(store, evidence), [])
+        finally:
+            store.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

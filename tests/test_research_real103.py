@@ -1,8 +1,10 @@
-"""Issue #103 真机复验中发现的三项最小修复回归：
+"""Issue #103 / #113 真机复验中发现的安全阻断、标题容错与 L1-only 回归：
 
-1. 点击列表卡后经 UserLoginActivity 短暂路由过渡：只读轮询等待详情出现，绝不重复点击；
-   若持续停留在登录页则按登录阻断停止全部设备动作。
-2. 列表 OCR 标题漏字/截断（与详情完整标题高度重合）不应把真实商品误判 pending。
+1. 任何位置（启动 preflight / 打开店铺 / 点击列表卡后 / 详情等待）首次出现 UserLoginActivity
+   或其他登录/验证页：立即抛出 AccessBlocked 并锁死 SafetyGate，零 12 秒轮询、零重试、
+   零后续设备动作。
+2. 列表 OCR 标题漏字/截断（与详情完整标题高度重合）不应把真实商品误判 pending，但不能取代
+   真实 item_id 与 seller_id 核验。
 3. L1-only 不采 L2 范围的详情滚动 extras（评价数量/参数/卖点），减少无效滚动与重复读取。
 """
 from __future__ import annotations
@@ -83,25 +85,27 @@ class TestLoginBridgeAndReal103Fixes(unittest.TestCase):
         env['runner'] = runner
         return env
 
-    def test_transient_login_trampoline_waits_read_only_then_opens_detail(self):
+    def test_login_activity_after_card_tap_blocks_immediately_without_12s_polling(self):
+        """#113 安全加固：点击列表卡后首次见到 UserLoginActivity 即刻阻断，禁止 12 秒轮询或重试。"""
         p = simple_product('930000000001', '龙牙战术软壳外套男防风', colors=('黑色',), sizes=('M',))
         env = self._custom_env(_LoginBridgeDevice, [p], login_polls=6)
         store, device = env['store'], env['device']
         try:
-            res = env['runner']().run(env['cid'], 0, max_products=5, max_seconds=600,
-                                      mode='l1_only')
-            self.assertEqual(res['stop_code'], 'list_completed')
-            self.assertTrue(res['l1_complete'])
-            self.assertEqual(device.detail_enters, 1)
-            # 只点击列表卡一次；等待期间只读 act_info，没有重复点击/返回
+            r = env['runner']()
+            res = r.run(env['cid'], 0, max_products=5, max_seconds=600, mode='l1_only')
+            self.assertEqual(res['status'], 'blocked_verify')
+            self.assertEqual(res['stop_code'], 'access_blocked')
+            self.assertEqual(res['counters'].get('blocked_verify'), 1)
+            self.assertTrue(r.gate.blocked)
+            self.assertEqual(r.gate.post_block_calls, 0)
+            self.assertEqual(res['counters'].get('detail_enter', 0), 0)
             self.assertEqual(device.card_taps, 1)
             after_tap = device.calls[device.card_tap_call_index + 1:]
-            # 等待登录过渡期间没有任何重复点击；仅在详情解析完成后正常返回列表
-            self.assertFalse(any(c[0] == 'tap' for c in after_tap))
-            self.assertEqual(device.forbidden_taps, [])
-            self.assertEqual(len(store.list_products()), 1)
-            self.assertEqual(store.list_products()[0]['identity_status'], 'verified')
-            self.assertEqual(store.get_list_cards(res['scan_id'])[0]['status'], 'l1_complete')
+            # 仅一次 act_info 检测到 UserLoginActivity，随后零任何设备调用（无 12s 轮询/重试）
+            self.assertEqual(len(after_tap), 1)
+            self.assertEqual(after_tap[0][0], 'act_info')
+            self.assertEqual(store.list_products(), [])
+            self.assertEqual(store.get_list_cards(res['scan_id'])[0]['status'], 'pending')
         finally:
             store.close()
 
@@ -110,15 +114,17 @@ class TestLoginBridgeAndReal103Fixes(unittest.TestCase):
         env = self._custom_env(_LoginBridgeDevice, [p], persistent=True)
         store, device = env['store'], env['device']
         try:
-            res = env['runner']().run(env['cid'], 0, max_products=5, max_seconds=600,
-                                      mode='l1_only')
+            r = env['runner']()
+            res = r.run(env['cid'], 0, max_products=5, max_seconds=600, mode='l1_only')
             self.assertEqual(res['status'], 'blocked_verify')
             self.assertEqual(res['stop_code'], 'access_blocked')
             self.assertEqual(res['counters'].get('blocked_verify'), 1)
+            self.assertTrue(r.gate.blocked)
+            self.assertEqual(r.gate.post_block_calls, 0)
             self.assertEqual(device.card_taps, 1)
             after_tap = device.calls[device.card_tap_call_index + 1:]
-            self.assertTrue(after_tap)
-            self.assertTrue(all(c[0] == 'act_info' for c in after_tap))
+            self.assertEqual(len(after_tap), 1)
+            self.assertEqual(after_tap[0][0], 'act_info')
             self.assertFalse(any(c[0] in ('back', 'swipe', 'start_url', 'tap') for c in after_tap))
             self.assertEqual(store.list_products(), [])
             card = store.get_list_cards(res['scan_id'])[0]

@@ -23,6 +23,7 @@ TAOBAO_PACKAGE = 'com.taobao.taobao'
 ACTIVITY_SHOP = 'ShopActivity'
 ACTIVITY_DETAIL = 'TTDetailActivity'
 VERIFY_ACTIVITIES = ('Ext2ContainerActivity', 'AlibcLoginActivity')
+LOGIN_ACTIVITIES = ('UserLoginActivity', 'AlibcLoginActivity')
 
 DEVICE_COUNTER_KEYS = ('act_info', 'dump_ui', 'capture_ocr', 'screencap', 'tap', 'swipe',
                        'drag_scroll', 'back', 'start_url', 'region_png', 'gallery_tap',
@@ -36,6 +37,14 @@ def is_access_blocked(exc: BaseException) -> bool:
 def is_verify_activity(short: str) -> bool:
     return bool(short) and (short in VERIFY_ACTIVITIES or 'Security' in short
                             or 'Verify' in short or 'Captcha' in short)
+
+
+def is_login_activity(short: str) -> bool:
+    return bool(short) and (short in LOGIN_ACTIVITIES or 'Login' in short)
+
+
+def is_blocked_activity(short: str) -> bool:
+    return is_verify_activity(short) or is_login_activity(short)
 
 
 class DeviceStopped(RuntimeError):
@@ -72,10 +81,22 @@ class SafetyGate:
             raise
 
     def preflight_check(self):
-        return self._invoke('preflight_check')
+        info = self._invoke('preflight_check')
+        short = (info or {}).get('short', '') if isinstance(info, dict) else ''
+        if is_blocked_activity(short):
+            reason = ('安全验证页面：' if is_verify_activity(short) else '登录页面：') + short
+            self.mark_blocked(reason)
+            raise AccessBlocked(reason)
+        return info
 
     def act_info(self):
-        return self._invoke('act_info')
+        info = self._invoke('act_info')
+        short = (info or {}).get('short', '') if isinstance(info, dict) else ''
+        if is_blocked_activity(short):
+            reason = ('安全验证页面：' if is_verify_activity(short) else '登录页面：') + short
+            self.mark_blocked(reason)
+            raise AccessBlocked(reason)
+        return info
 
     def current_activity_short(self) -> str:
         return self._invoke('current_activity_short')
@@ -174,8 +195,11 @@ class AdbDevice:
 
     def assert_not_blocked_activity(self, info: dict | None = None) -> dict:
         info = info or self.act_info()
-        if is_verify_activity(info.get('short', '')):
-            raise AccessBlocked(f"安全验证页面：{info.get('short')}")
+        short = info.get('short', '')
+        if is_verify_activity(short):
+            raise AccessBlocked(f"安全验证页面：{short}")
+        if is_login_activity(short):
+            raise AccessBlocked(f"登录页面：{short}")
         return info
 
     def dump_ui(self, attempts: int = 2) -> UI | None:
@@ -367,6 +391,8 @@ class AdbDevice:
             short = info.get('short', '')
             if is_verify_activity(short):
                 raise AccessBlocked('安全验证页面：' + short)
+            if is_login_activity(short):
+                raise AccessBlocked('登录页面：' + short)
             if short != ACTIVITY_DETAIL:
                 return last
             ui = self.dump_ui(attempts=1)

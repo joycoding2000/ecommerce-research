@@ -18,7 +18,7 @@ from typing import Any, Callable
 from ui import AccessBlocked, BLOCK_RE
 
 from . import parsing, sku, util
-from .device import SafetyGate, is_access_blocked, is_verify_activity
+from .device import SafetyGate, is_access_blocked, is_login_activity, is_verify_activity
 from .store import Store
 from .timing import TimingRecorder
 
@@ -40,8 +40,8 @@ def _ocr_joined(res) -> str:
 
 
 def _is_login_activity(short: str) -> bool:
-    """淘宝账号选择/登录页：出现即停止全部设备动作（仅在详情打开等待中允许只读短暂过渡）。"""
-    return short == 'UserLoginActivity'
+    """淘宝账号选择/登录页：首次出现即立即停止全部设备动作，不做延迟轮询或重试。"""
+    return is_login_activity(short)
 
 
 def _check_ocr_blocked(res) -> None:
@@ -314,28 +314,24 @@ class Runner:
             info = self.gate.act_info()
         return info
 
-    def _wait_detail_activity(self, tries: int = 48, interval: float = 0.25):
+    def _wait_detail_activity(self, tries: int = 12, interval: float = 0.25):
         """点击列表卡/直连后只读等待详情页出现（不点击、不返回）。
 
-        淘宝偶发以 UserLoginActivity 作为已登录会话的短暂路由过渡页：只在本地轮询
-        act_info 等待其进入 TTDetailActivity（绝不重复点击坐标）。若持续停留登录页，
-        按登录阻断抛出 AccessBlocked，后续零设备动作；若短暂过渡后回到店铺列表，
-        返回当前信息交由调用方按未打开详情处理。
+        严格安全边界：首次检测到任何安全验证页或登录页（含 UserLoginActivity）
+        即刻抛出 AccessBlocked 并锁死 SafetyGate，后续零设备动作（禁止 12 秒轮询、
+        禁止返回重试、禁止再次点击）。
         """
         info = self.gate.act_info()
-        login_seen = 0
         shop_ticks = 0
         for i in range(max(1, int(tries))):
             short = info.get('short', '')
             if is_verify_activity(short):
                 raise AccessBlocked('安全验证页面：' + short)
+            if _is_login_activity(short):
+                raise AccessBlocked('登录页面：' + short)
             if short == 'TTDetailActivity':
                 return info
-            if short == 'UserLoginActivity':
-                login_seen += 1
-            elif short == 'ShopActivity':
-                if login_seen:
-                    return info
+            if short == 'ShopActivity':
                 shop_ticks += 1
                 if shop_ticks >= 8:
                     return info
@@ -345,8 +341,6 @@ class Runner:
                 break
             self.sleep(interval)
             info = self.gate.act_info()
-        if info.get('short') == 'UserLoginActivity':
-            raise AccessBlocked('登录页面：UserLoginActivity 持续未进入详情，停止设备动作')
         return info
 
     # ------------------------------------------------------------------ 实现
@@ -1157,8 +1151,8 @@ class Runner:
             short = info.get('short', '')
             if is_verify_activity(short):
                 raise AccessBlocked('安全验证页面：' + short)
-            if short == 'UserLoginActivity':
-                raise AccessBlocked('登录页面：UserLoginActivity（点击前已停留在登录页，停止设备动作）')
+            if _is_login_activity(short):
+                raise AccessBlocked('登录页面：' + short + '（点击前已停留在登录页，停止设备动作）')
             if not direct and short != 'ShopActivity':
                 # 不在店铺列表时绝不再按列表坐标盲点；仅有限返回后由下一次受限尝试处理
                 store.record_run_event(run_id, 'detail_open_attempt', unit_key=unit_key,
