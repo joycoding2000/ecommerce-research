@@ -713,10 +713,10 @@ class Runner:
             advanced_res = None
             before_res = res
             for attempt in range(2):
-                with timing.phase('navigation', 'list swipe'):
-                    gate.swipe(540, 1900, 540, 800, 420)
+                with timing.phase('navigation', 'list drag-hold scroll'):
+                    gate.drag_scroll(540, 1900, 800)
                 timing.counter('list_swipe')
-                self.sleep(0.05)
+                self.sleep(0.15)
                 with timing.phase('ocr_list', 'swipe check OCR'):
                     cand = gate.capture_ocr()
                 _check_ocr_blocked(cand)

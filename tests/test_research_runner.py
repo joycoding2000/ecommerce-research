@@ -353,7 +353,7 @@ class TestRunnerEndToEnd(unittest.TestCase):
             self.assertEqual(scan['end_marker'], 0)
             self.assertEqual(res['counters'].get('empty_scroll'), 2)
             self.assertEqual(res['counters'].get('no_progress_pause'), 1)
-            self.assertEqual(sum(1 for c in device.calls if c[0] == 'swipe'), 2)
+            self.assertEqual(sum(1 for c in device.calls if c[0] in ('swipe', 'drag_scroll')), 2)
             self.assertEqual(len(store.list_products()), 2)
             self.assertFalse(res.get('l1_complete', False))
             self.assertEqual(store.get_run(res['run_id'])['status'], 'paused_owner')
