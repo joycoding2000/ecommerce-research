@@ -13,12 +13,23 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from ui import AccessBlocked, BLOCK_RE
 
 from . import parsing, sku, util
-from .device import SafetyGate, is_access_blocked, is_login_activity, is_verify_activity
+from .device import (
+    PAGE_ORDINARY_ACCOUNT_SELECTOR,
+    PAGE_RELOGIN_AUTH,
+    PAGE_SECURITY_VERIFY,
+    PAGE_UNKNOWN,
+    SafetyGate,
+    classify_page,
+    is_access_blocked,
+    is_login_activity,
+    is_verify_activity,
+)
 from .store import Store
 from .timing import TimingRecorder
 
@@ -33,6 +44,10 @@ class RunLockedError(RuntimeError):
 
 class ReturnToListError(RuntimeError):
     """详情处理完成后有限安全导航仍无法回到店铺全部宝贝列表。"""
+
+
+class GracefulStopRequested(Exception):
+    """收到主动停止请求（stop 文件或 CLI 优雅停止信号），保存断点并正常退出。"""
 
 
 def _ocr_joined(res) -> str:
@@ -54,10 +69,14 @@ class Runner:
     def __init__(self, store: Store, evidence, device, *, clock: Callable[[], float] = util.monotonic,
                  now_fn: Callable[[], str] = util.now_iso, sleep_fn: Callable[[float], None] = time.sleep,
                  stale_after_seconds: float = 180.0, allow_cart_fallback: bool = False,
-                 legacy_list_capture: bool = False):
+                 legacy_list_capture: bool = False,
+                 stop_file: str | Path | None = None,
+                 notice_file: str | Path | None = None,
+                 target_account_label: str | None = None):
         self.store = store
         self.evidence = evidence
-        self.gate = device if isinstance(device, SafetyGate) else SafetyGate(device)
+        self.gate = (device if isinstance(device, SafetyGate)
+                     else SafetyGate(device, target_account_label=target_account_label))
         self.clock = clock
         self.now_fn = now_fn
         self.sleep = sleep_fn
@@ -66,6 +85,64 @@ class Runner:
         self.allow_cart_fallback = bool(allow_cart_fallback)
         # L1 列表扫描对照/基线：True=旧式全屏 screencap -p OCR 路径；False=快速原始帧 gzip+裁剪路径
         self.legacy_list_capture = bool(legacy_list_capture)
+        self.stop_file = Path(stop_file) if stop_file else None
+        if notice_file:
+            self.notice_file: Path | None = Path(notice_file)
+        elif store.path and str(store.path) != ':memory:':
+            self.notice_file = Path(store.path).resolve().parent / 'operator_notice.json'
+        else:
+            self.notice_file = None
+        self._external_stop_flag = False
+
+    def request_stop(self) -> None:
+        self._external_stop_flag = True
+
+    def _check_stop_requested(self) -> None:
+        if self._external_stop_flag:
+            raise GracefulStopRequested('收到主动停止信号')
+        if self.stop_file and self.stop_file.exists():
+            raise GracefulStopRequested(f'检测到停止标记文件：{self.stop_file.name}')
+
+    def _clear_stop_file(self) -> None:
+        if self.stop_file and self.stop_file.exists():
+            try:
+                self.stop_file.unlink()
+            except OSError:
+                pass
+
+    def _write_operator_notice(self, *, needs_human_action: bool, page_category: str,
+                               stop_code: str, stop_detail: str, shop: dict,
+                               run_id: int, scan_id: int | None,
+                               anchor: dict | None = None,
+                               verification_queue: dict | None = None) -> None:
+        if not self.notice_file:
+            return
+        payload = {
+            'schema': 'ecom-operator-notice/1',
+            'updated_at': self.now_fn(),
+            'needs_human_action': bool(needs_human_action),
+            'page_category': page_category,
+            'stop_code': stop_code,
+            'stop_detail': str(stop_detail or '')[:500],
+            'run_id': run_id,
+            'scan_id': scan_id,
+            'shop': {
+                'slot': shop.get('slot'), 'name': shop.get('name', ''),
+                'shop_id': shop.get('shop_id', ''), 'seller_id': shop.get('seller_id', ''),
+            },
+            'anchor': anchor or {},
+            'verification_queue': verification_queue or {},
+            'action_required': (
+                '请由 Owner 在手机上正常完成淘宝认证/验证并确认回到正常店铺页面，'
+                '确认无其他进程占用后再显式启动新的断点续扫命令；程序不会自动登录或绕过验证。'
+                if needs_human_action else '无需人工认证；如需继续可显式启动断点续扫。'
+            ),
+        }
+        try:
+            self.notice_file.parent.mkdir(parents=True, exist_ok=True)
+            self.notice_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------ 公共入口
     def run(self, campaign_id: int, slot: int, *, max_products: int = 20,
@@ -159,19 +236,87 @@ class Runner:
                 self.store.finish_run(run_id, 'paused_owner', stop_code=result.get('stop_code', ''),
                                       stop_detail=result.get('stop_detail', ''), wall_ms=wall_ms,
                                       summary=summary, now=self.now_fn())
+            self._write_operator_notice(
+                needs_human_action=False, page_category='normal_list',
+                stop_code=result.get('stop_code', ''), stop_detail=result.get('stop_detail', ''),
+                shop=ctx['shop'], run_id=run_id, scan_id=ctx.get('scan_id'),
+                anchor=ctx.get('last_anchor'), verification_queue=summary.get('verification_queue'))
+            return summary
+        except GracefulStopRequested as exc:
+            wall_ms = max(0, int((self.clock() - wall_start) * 1000))
+            scan_id = ctx.get('scan_id')
+            anchor = ctx.get('last_anchor') or {}
+            if scan_id:
+                try:
+                    scan_row = self.store.get_list_scan(int(scan_id))
+                    if scan_row and not scan_row.get('finished_at'):
+                        if not anchor:
+                            anchor = json.loads(scan_row.get('anchor_json') or '{}')
+                        self.store.finish_list_scan(
+                            int(scan_id), 'paused_owner', end_marker=bool(scan_row.get('end_marker')),
+                            gap_detected=True, wall_ms=wall_ms,
+                            stop_reason=f'主动停止（{exc}），已保存断点可续扫', anchor=anchor,
+                            now=self.now_fn())
+                except Exception:
+                    pass
+            self._clear_stop_file()
+            self.store.record_run_event(
+                run_id, 'owner_stop', outcome='paused_owner', reason_code='owner_stop',
+                detail=str(exc)[:300], now=self.now_fn())
+            summary.update({
+                'status': 'paused_owner', 'stop_code': 'owner_stop',
+                'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
+                'scan_id': scan_id, 'scan_status': 'paused_owner' if scan_id else '',
+                'items': ctx.get('items_processed', []),
+                'product_timings': ctx.get('product_timings', []),
+                'l2': ctx.get('l2_summaries', []),
+                'counters': self.store.get_counters(run_id),
+                'device_stats': self._metrics_diff(stats_start),
+                'timing': self.store.timing_summary(run_id),
+            })
+            summary['timing_sum_ms'] = sum(summary['timing'].values())
+            summary.update(self._scan_summaries(ctx))
+            self.store.finish_run(run_id, 'paused_owner', stop_code='owner_stop',
+                                  stop_detail=str(exc)[:500], wall_ms=wall_ms,
+                                  summary=summary, now=self.now_fn())
+            self._write_operator_notice(
+                needs_human_action=False, page_category='normal_list',
+                stop_code='owner_stop', stop_detail=str(exc),
+                shop=ctx['shop'], run_id=run_id, scan_id=scan_id,
+                anchor=anchor, verification_queue=summary.get('verification_queue'))
             return summary
         except AccessBlocked as exc:
-            self.gate.mark_blocked(str(exc))
-            # 阻断后零设备调用：只写数据库证据/状态
+            act_short = ctx.get('last_context', {}).get('activity_short', '')
+            page_cat = self.gate.block_category or self.gate.infer_block_category(str(exc), act_short)
+            self.gate.mark_blocked(str(exc), category=page_cat)
+            # 阻断后零设备调用：只写数据库证据/断点/通知状态
             wall_ms = max(0, int((self.clock() - wall_start) * 1000))
             self.store.increment_counter(run_id, 'blocked_verify', 1)
             ctx['blocked'] = True
+            scan_id = ctx.get('scan_id')
+            anchor = ctx.get('last_anchor') or {}
+            if scan_id:
+                try:
+                    scan_row = self.store.get_list_scan(int(scan_id))
+                    if scan_row and not scan_row.get('finished_at'):
+                        if not anchor:
+                            anchor = json.loads(scan_row.get('anchor_json') or '{}')
+                        self.store.update_scan_anchor(
+                            int(scan_id), anchor=anchor,
+                            stop_reason=f'{page_cat}：{str(exc)[:220]}')
+                except Exception:
+                    pass
             db_errors: list[str] = []
             try:
                 ev_id = self.evidence.record_json(
                     'blocked_page',
                     {'reason': str(exc)[:300],
-                     'activity_short': ctx.get('last_context', {}).get('activity_short', ''),
+                     'page_category': page_cat,
+                     'activity_short': act_short,
+                     'shop_id': ctx['shop'].get('shop_id', ''),
+                     'seller_id': ctx['shop'].get('seller_id', ''),
+                     'scan_id': scan_id,
+                     'anchor': anchor,
                      'note': '检测到登录/安全验证/访问限制后立即停止设备操作；未保存账号或整屏敏感信息'},
                     source='safety_gate', campaign_id=campaign_id, run_id=run_id,
                     shop_id=shop['id'], product_id=None, note='安全验证/访问受限暂停证据')
@@ -181,12 +326,17 @@ class Runner:
                 db_errors.append(f"blocked evidence: {type(db_exc).__name__}: {db_exc}")
                 summary['blocked_evidence_error'] = db_errors[-1]
             self.store.record_run_event(run_id, 'blocked_verify', outcome='stopped',
-                                        reason_code='access_blocked', detail=str(exc)[:300],
-                                        now=self.now_fn())
+                                        reason_code=page_cat or 'access_blocked',
+                                        detail=str(exc)[:300], now=self.now_fn())
             summary.update({
                 'status': 'blocked_verify', 'stop_code': 'access_blocked',
+                'page_category': page_cat,
                 'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
-                'scan_id': ctx.get('scan_id'),
+                'scan_id': scan_id,
+                'scan_status': 'blocked_verify' if scan_id else '',
+                'needs_human_action': True,
+                'items': ctx.get('items_processed', []),
+                'product_timings': ctx.get('product_timings', []),
                 'counters': self.store.get_counters(run_id),
                 'device_stats': self._metrics_diff(stats_start),
                 'timing': self.store.timing_summary(run_id),
@@ -197,6 +347,11 @@ class Runner:
             self.store.finish_run(run_id, 'blocked_verify', stop_code='access_blocked',
                                   stop_detail=str(exc)[:500], wall_ms=wall_ms,
                                   summary=summary, now=self.now_fn())
+            self._write_operator_notice(
+                needs_human_action=True, page_category=page_cat,
+                stop_code='access_blocked', stop_detail=str(exc),
+                shop=ctx['shop'], run_id=run_id, scan_id=scan_id,
+                anchor=anchor, verification_queue=summary.get('verification_queue'))
             if db_errors:
                 raise RuntimeError('阻断状态证据落库失败：' + '；'.join(db_errors))
             return summary
@@ -435,6 +590,7 @@ class Runner:
 
         # 3) 列表逐屏循环
         while True:
+            self._check_stop_requested()
             if not current_screen_persisted:
                 if res is None:
                     with timing.phase('ocr_list', 'list screen OCR'):
@@ -494,6 +650,7 @@ class Runner:
             else:
                 pending_cards = [c for c in screen_rows if c['status'] == 'pending']
             for card in pending_cards:
+                self._check_stop_requested()
                 if check_limits():
                     store.update_scan_anchor(scan_id, anchor=anchor)
                     return {'status': 'completed_slice', 'stop_code': 'slice_limit',
@@ -521,6 +678,7 @@ class Runner:
                 store.heartbeat_run(run_id, now=self.now_fn(), steps_delta=1,
                                     last_unit_key=f"product:{outcome.get('product_id') or card['card_key']}")
             # 处理完当前屏卡片
+            self._check_stop_requested()
             if check_limits():
                 store.update_scan_anchor(scan_id, anchor=anchor)
                 return {'status': 'completed_slice', 'stop_code': 'slice_limit',

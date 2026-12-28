@@ -15,7 +15,9 @@ import subprocess
 import tempfile
 import time
 from io import BytesIO
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterable
+import json
 
 from ui import AccessBlocked, BLOCK_RE, UI, parse_ui
 
@@ -24,6 +26,28 @@ ACTIVITY_SHOP = 'ShopActivity'
 ACTIVITY_DETAIL = 'TTDetailActivity'
 VERIFY_ACTIVITIES = ('Ext2ContainerActivity', 'AlibcLoginActivity')
 LOGIN_ACTIVITIES = ('UserLoginActivity', 'AlibcLoginActivity')
+
+VERIFY_TEXT_RE = re.compile(
+    r'滑动验证|安全验证|访问受限|访问频繁|操作频繁|验证码|拖动滑块|异常访问|'
+    r'请完成验证|风险提示|账号异常|行为验证|人机验证|身份验证|二次验证|'
+    r'验证失败|访问异常|拖放|指定区域|完成拼图|图片验证|请完成安全验证|'
+    r'点击完成验证|点选.*文字|拖动.*完成|安全验证页'
+)
+RELOGIN_TEXT_RE = re.compile(
+    r'请先登录|立即登录|登录后|请登录|本机号码一键登录|手机号一键登录|'
+    r'账号登录|其他登录方式|短信验证码登录|密码登录|重新登录|登录已过期|'
+    r'登录失效|授权登录|选择登录账号|切换账号登录'
+)
+ORDINARY_SELECTOR_CUE_RE = re.compile(r'切换账号|选择账号')
+ACTIVE_SESSION_PROOF_RE = re.compile(r'当前登录|已登录|当前账号|退出登录')
+
+PAGE_NORMAL_LIST = 'normal_list'
+PAGE_NORMAL_SHOP = 'normal_shop'
+PAGE_NORMAL_DETAIL = 'normal_detail'
+PAGE_ORDINARY_ACCOUNT_SELECTOR = 'ordinary_account_selector'
+PAGE_RELOGIN_AUTH = 'relogin_auth'
+PAGE_SECURITY_VERIFY = 'security_verify'
+PAGE_UNKNOWN = 'unknown_page'
 
 DEVICE_COUNTER_KEYS = ('act_info', 'dump_ui', 'capture_ocr', 'screencap', 'tap', 'swipe',
                        'drag_scroll', 'back', 'start_url', 'region_png', 'gallery_tap',
@@ -47,6 +71,81 @@ def is_blocked_activity(short: str) -> bool:
     return is_verify_activity(short) or is_login_activity(short)
 
 
+def classify_page(activity_short: str, *, package: str = '',
+                  texts: Iterable[str] = (), is_list: bool = False) -> dict[str, Any]:
+    """确定性页面分类（默认 fail-closed）。
+
+    分类：
+    - security_verify：滑块/验证码/风控/安全验证 -> 立即停止
+    - relogin_auth：UserLoginActivity/登录失效/重新认证/一键登录等 -> 立即停止，严禁自动点账号
+    - ordinary_account_selector：仅在明确非登录非验证 Activity 且同时出现已认证会话证明与
+      普通切换提示、且零登录/验证关键词时认定；仍要求本机显式 Owner 配置与唯一匹配，否则阻断
+    - normal_list / normal_shop / normal_detail：正常淘宝店铺/详情页
+    - unknown_page：空/非淘宝/未识别/含混页面 -> fail-closed
+    """
+    short = str(activity_short or '').strip()
+    pkg = str(package or '').strip()
+    joined = ' '.join(str(t or '').strip() for t in (texts or ()) if str(t or '').strip())
+    if is_verify_activity(short):
+        return {'category': PAGE_SECURITY_VERIFY, 'reason': f'verify_activity:{short}',
+                'stop_required': True, 'allow_ordinary_account_select': False}
+    vm = VERIFY_TEXT_RE.search(joined)
+    if vm:
+        return {'category': PAGE_SECURITY_VERIFY, 'reason': f'verify_text:{vm.group(0)}',
+                'stop_required': True, 'allow_ordinary_account_select': False}
+    if is_login_activity(short) or ('Auth' in short and short != ACTIVITY_SHOP):
+        return {'category': PAGE_RELOGIN_AUTH, 'reason': f'login_activity:{short}',
+                'stop_required': True, 'allow_ordinary_account_select': False}
+    rm = RELOGIN_TEXT_RE.search(joined)
+    if rm:
+        return {'category': PAGE_RELOGIN_AUTH, 'reason': f'relogin_text:{rm.group(0)}',
+                'stop_required': True, 'allow_ordinary_account_select': False}
+    if pkg and pkg != TAOBAO_PACKAGE:
+        return {'category': PAGE_UNKNOWN, 'reason': f'non_taobao_package:{pkg}',
+                'stop_required': True, 'allow_ordinary_account_select': False}
+    # 已认证会话内的普通账号选择器：必须具备强正面证据（非登录/非验证/非含混 + 已登录会话证明）
+    in_session_activity = bool(short) and (
+        'AccountSwitch' in short or short == ACTIVITY_SHOP
+    )
+    if (in_session_activity and ORDINARY_SELECTOR_CUE_RE.search(joined)
+            and ACTIVE_SESSION_PROOF_RE.search(joined)):
+        return {'category': PAGE_ORDINARY_ACCOUNT_SELECTOR,
+                'reason': f'in_session_selector:{short}',
+                'stop_required': False, 'allow_ordinary_account_select': True}
+    if ORDINARY_SELECTOR_CUE_RE.search(joined):
+        # 出现“切换账号/选择账号”但缺少已认证会话证据 -> 含混即按阻断处理
+        return {'category': PAGE_RELOGIN_AUTH,
+                'reason': f'ambiguous_account_selector:{short or "unknown"}',
+                'stop_required': True, 'allow_ordinary_account_select': False}
+    if short == ACTIVITY_DETAIL:
+        return {'category': PAGE_NORMAL_DETAIL, 'reason': 'detail_activity',
+                'stop_required': False, 'allow_ordinary_account_select': False}
+    if short == ACTIVITY_SHOP:
+        return {'category': PAGE_NORMAL_LIST if is_list else PAGE_NORMAL_SHOP,
+                'reason': 'shop_list' if is_list else 'shop_activity',
+                'stop_required': False, 'allow_ordinary_account_select': False}
+    return {'category': PAGE_UNKNOWN, 'reason': f'unknown_activity:{short or "empty"}',
+            'stop_required': True, 'allow_ordinary_account_select': False}
+
+
+def load_local_account_config(config_path: str | Path | None = None) -> str | None:
+    """只从 Owner 显式指定的本机 JSON 配置文件读取目标账号显示标签（不读系统凭据/不猜账号/不落日志）。"""
+    raw_path = str(config_path or os.environ.get('ECOM_LOCAL_ACCOUNT_CONFIG') or '').strip()
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding='utf-8-sig'))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    label = str(data.get('target_account_label') or '').strip()
+    return label or None
+
+
 class DeviceStopped(RuntimeError):
     """安全闸门已锁死后的本地拒绝（不产生设备动作）。"""
 
@@ -54,16 +153,88 @@ class DeviceStopped(RuntimeError):
 class SafetyGate:
     """包裹任意设备接口：AccessBlocked 后锁死；记录阻断后的非法调用次数。"""
 
-    def __init__(self, device):
+    def __init__(self, device, *, target_account_label: str | None = None):
         self.device = device
         self.blocked = False
         self.block_reason = ''
+        self.block_category = ''
         self.post_block_calls = 0
         self.call_count = 0
+        self._target_account_label = (target_account_label or '').strip() or None
+        self.ordinary_account_selects = 0
 
-    def mark_blocked(self, reason: str) -> None:
+    def mark_blocked(self, reason: str, *, category: str = '') -> None:
         self.blocked = True
         self.block_reason = reason or 'AccessBlocked'
+        if category:
+            self.block_category = category
+        elif not self.block_category:
+            self.block_category = self.infer_block_category(self.block_reason)
+
+    @staticmethod
+    def infer_block_category(reason: str, activity_short: str = '') -> str:
+        res = classify_page(activity_short, texts=(reason,))
+        cat = res.get('category', '')
+        if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
+            return cat
+        if '登录' in (reason or '') or 'Login' in (reason or ''):
+            return PAGE_RELOGIN_AUTH
+        if '验证' in (reason or '') or '滑块' in (reason or '') or '受限' in (reason or ''):
+            return PAGE_SECURITY_VERIFY
+        return PAGE_UNKNOWN
+
+    def handle_ordinary_account_selector(self, info: dict, texts: Iterable[str] = ()) -> dict[str, Any]:
+        """仅在已认证会话内非安全非认证普通账号选择器 + 本机明确配置时允许一次正常 UI 选择；否则阻断。"""
+        short = (info or {}).get('short', '') if isinstance(info, dict) else ''
+        pkg = (info or {}).get('package', '') if isinstance(info, dict) else ''
+        cls = classify_page(short, package=pkg, texts=texts)
+        cat = cls['category']
+        if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
+            reason = f"{cat}:{cls['reason']}"
+            self.mark_blocked(reason, category=cat)
+            raise AccessBlocked(reason)
+        if cat != PAGE_ORDINARY_ACCOUNT_SELECTOR:
+            return cls
+        if self.blocked or self.ordinary_account_selects >= 1 or not self._target_account_label:
+            reason = '普通账号选择缺少本机明确配置或已达单次上限，按阻断停止'
+            self.mark_blocked(reason, category=PAGE_RELOGIN_AUTH)
+            raise AccessBlocked(reason)
+        ui = self.dump_ui(attempts=1)
+        if ui is None:
+            reason = '普通账号选择页面无法读取 UI 节点，按阻断停止'
+            self.mark_blocked(reason, category=PAGE_UNKNOWN)
+            raise AccessBlocked(reason)
+        if any(getattr(n, 'password', False) for n in getattr(ui, 'all_nodes', [])):
+            reason = '普通账号选择页面出现密码输入节点，按阻断停止'
+            self.mark_blocked(reason, category=PAGE_RELOGIN_AUTH)
+            raise AccessBlocked(reason)
+        # 二次用完整 UI 节点复核分类，防止出现登录/验证文案
+        cls2 = classify_page(short, package=pkg, texts=ui.words())
+        if cls2['category'] != PAGE_ORDINARY_ACCOUNT_SELECTOR:
+            reason = f"{cls2['category']}:{cls2['reason']}"
+            self.mark_blocked(reason, category=cls2['category'])
+            raise AccessBlocked(reason)
+        matches = []
+        for n in getattr(ui, 'taobao', []):
+            if not getattr(n, 'bounds', None):
+                continue
+            own = n.own_lines()
+            if any(line == self._target_account_label for line in own):
+                matches.append(n)
+        if len(matches) != 1:
+            reason = '普通账号选择未唯一匹配本机配置目标账号，按阻断停止'
+            self.mark_blocked(reason, category=PAGE_RELOGIN_AUTH)
+            raise AccessBlocked(reason)
+        center = matches[0].center()
+        if not center:
+            reason = '普通账号选择目标节点无有效坐标，按阻断停止'
+            self.mark_blocked(reason, category=PAGE_UNKNOWN)
+            raise AccessBlocked(reason)
+        self.ordinary_account_selects += 1
+        self.tap(center[0], center[1])
+        after = self.act_info()
+        return {'category': PAGE_ORDINARY_ACCOUNT_SELECTOR, 'selected': True,
+                'after_activity': (after or {}).get('short', '')}
 
     def _invoke(self, name: str, *args, **kwargs):
         if self.blocked:
@@ -84,8 +255,9 @@ class SafetyGate:
         info = self._invoke('preflight_check')
         short = (info or {}).get('short', '') if isinstance(info, dict) else ''
         if is_blocked_activity(short):
+            cat = PAGE_SECURITY_VERIFY if is_verify_activity(short) else PAGE_RELOGIN_AUTH
             reason = ('安全验证页面：' if is_verify_activity(short) else '登录页面：') + short
-            self.mark_blocked(reason)
+            self.mark_blocked(reason, category=cat)
             raise AccessBlocked(reason)
         return info
 
@@ -93,8 +265,9 @@ class SafetyGate:
         info = self._invoke('act_info')
         short = (info or {}).get('short', '') if isinstance(info, dict) else ''
         if is_blocked_activity(short):
+            cat = PAGE_SECURITY_VERIFY if is_verify_activity(short) else PAGE_RELOGIN_AUTH
             reason = ('安全验证页面：' if is_verify_activity(short) else '登录页面：') + short
-            self.mark_blocked(reason)
+            self.mark_blocked(reason, category=cat)
             raise AccessBlocked(reason)
         return info
 

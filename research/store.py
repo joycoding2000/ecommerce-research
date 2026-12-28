@@ -198,7 +198,11 @@ CREATE TABLE IF NOT EXISTS product_observations(
   prices_json TEXT,
   display_price_cents INTEGER,
   display_price_label TEXT,
+  display_price_status TEXT NOT NULL DEFAULT '',
+  display_price_reason TEXT NOT NULL DEFAULT '',
+  price_conditions_json TEXT NOT NULL DEFAULT '[]',
   sales_raw TEXT,
+  sales_scope TEXT NOT NULL DEFAULT '',
   review_entry_raw TEXT,
   discounts_json TEXT,
   attributes_json TEXT,
@@ -450,11 +454,26 @@ class Store:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys = ON')
         db.executescript(SCHEMA_SQL)
+        cls._ensure_v1_columns(db)
         db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (SCHEMA_VERSION,))
         db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('profile', 'fresh-isolated')")
         db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('created_at', ?)", (util.now_iso(),))
         db.commit()
         return cls(db, path)
+
+    @staticmethod
+    def _ensure_v1_columns(db: sqlite3.Connection) -> None:
+        """为既有 research_v1 新库平滑补齐结构化价格/销量语义列（不触碰非 research_v1 旧库）。"""
+        cols = {row['name'] for row in db.execute('PRAGMA table_info(product_observations)')}
+        additions = (
+            ('display_price_status', "TEXT NOT NULL DEFAULT ''"),
+            ('display_price_reason', "TEXT NOT NULL DEFAULT ''"),
+            ('price_conditions_json', "TEXT NOT NULL DEFAULT '[]'"),
+            ('sales_scope', "TEXT NOT NULL DEFAULT ''"),
+        )
+        for name, ddl in additions:
+            if name not in cols:
+                db.execute(f'ALTER TABLE product_observations ADD COLUMN {name} {ddl}')
 
     def close(self) -> None:
         try:
@@ -1413,10 +1432,11 @@ class Store:
             '''INSERT INTO product_observations(product_id, campaign_id, run_id, observed_at,
                observation_kind, identity_status, brand_state, title_full, title_source,
                title_raw_intent, title_nodes_raw_json, prices_json, display_price_cents,
-               display_price_label, sales_raw, review_entry_raw, discounts_json,
+               display_price_label, display_price_status, display_price_reason,
+               price_conditions_json, sales_raw, sales_scope, review_entry_raw, discounts_json,
                attributes_json, sku_hint, image_ref, source_level, fields_requested_json,
                fields_unknown_json, evidence_id, unit_wall_ms, notes)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (product_id, campaign_id, run_id, observed_at or util.now_iso(), observation_kind,
              identity_status, brand_state,
              j('title_full'), j('title_source'), j('title_raw_intent'),
@@ -1425,7 +1445,12 @@ class Store:
                    if 'title_nodes_raw' in fields else None),
              j('prices_json') if 'prices_json' in fields
              else (json.dumps(fields['prices'], ensure_ascii=False) if 'prices' in fields else None),
-             nullable('display_price_cents'), j('display_price_label'), j('sales_raw'),
+             nullable('display_price_cents'), j('display_price_label'),
+             str(fields.get('display_price_status') or ''),
+             str(fields.get('display_price_reason') or ''),
+             (j('price_conditions_json') if 'price_conditions_json' in fields
+              else json.dumps(fields.get('price_conditions') or [], ensure_ascii=False)),
+             j('sales_raw'), str(fields.get('sales_scope') or ''),
              j('review_entry_raw'),
              j('discounts_json') if 'discounts_json' in fields
              else (json.dumps(fields['discounts'], ensure_ascii=False)
@@ -1873,3 +1898,165 @@ class Store:
             'verification_queue': self.verification_queue_summary(campaign_id=campaign_id),
             'counters': counters,
         }
+
+    # ------------------------------------------------------------------ 进度快照与只读交接导出
+    @staticmethod
+    def _note_kv(notes: str, key: str) -> str:
+        m = re.search(rf'(?:^|[;；\s]){re.escape(key)}=([^;；\s]+)', str(notes or ''))
+        return m.group(1).strip() if m else ''
+
+    def progress_snapshot(self, *, campaign_id: int | None = None) -> dict[str, Any]:
+        """只读进度快照：区分已确认完整有效、已确认缺项、待核验、失败、冲突与最新断点。"""
+        where = ['1=1']
+        args: list[Any] = []
+        if campaign_id is not None:
+            where.append('o.campaign_id=?')
+            args.append(int(campaign_id))
+        cond = ' AND '.join(where)
+        latest_rows = [dict(r) for r in self.db.execute(
+            f'''SELECT p.id AS product_id, p.item_id, p.identity_status, p.seller_id,
+                       o.id AS observation_id, o.title_full, o.display_price_cents,
+                       o.display_price_label, o.display_price_status, o.sales_raw, o.notes
+                FROM product_observations o
+                JOIN products p ON p.id = o.product_id
+                WHERE {cond}
+                  AND o.id = (SELECT MAX(o2.id) FROM product_observations o2
+                              WHERE o2.product_id = o.product_id
+                                AND (? IS NULL OR o2.campaign_id = ?))
+                ORDER BY p.id''',
+            args + [campaign_id, campaign_id])]
+        verified_complete = 0
+        verified_missing_fields = 0
+        conditional_price_count = 0
+        for r in latest_rows:
+            if r['identity_status'] != 'verified' or not (r.get('item_id') or '').strip():
+                continue
+            p_status = (r.get('display_price_status') or self._note_kv(r.get('notes', ''), 'price_status'))
+            if p_status == 'conditional':
+                conditional_price_count += 1
+            has_title = bool((r.get('title_full') or '').strip())
+            has_price = r.get('display_price_cents') is not None and p_status in ('ok', 'conditional', 'zero', '')
+            if r.get('display_price_cents') is None:
+                has_price = False
+            has_sales = bool((r.get('sales_raw') or '').strip())
+            if has_title and has_price and has_sales:
+                verified_complete += 1
+            else:
+                verified_missing_fields += 1
+        vq = self.verification_queue_summary(campaign_id=campaign_id)
+        scan_sql = 'SELECT * FROM list_scans' + (' WHERE campaign_id=?' if campaign_id is not None else '') + ' ORDER BY id DESC LIMIT 1'
+        scan_row = self.db.execute(scan_sql, ([int(campaign_id)] if campaign_id is not None else [])).fetchone()
+        latest_scan = None
+        if scan_row:
+            s = dict(scan_row)
+            try:
+                anchor = json.loads(s.get('anchor_json') or '{}')
+            except Exception:
+                anchor = {}
+            latest_scan = {
+                'scan_id': int(s['id']), 'campaign_id': int(s['campaign_id']),
+                'shop_id': int(s['shop_id']), 'status': s['status'],
+                'screens': int(s['screens'] or 0), 'cards_unique': int(s['cards_unique'] or 0),
+                'unrecognized': int(s['unrecognized'] or 0), 'end_marker': bool(s['end_marker']),
+                'stop_reason': s.get('stop_reason', ''), 'anchor': anchor,
+            }
+        return {
+            'verified_distinct_products': verified_complete + verified_missing_fields,
+            'verified_complete_valid': verified_complete,
+            'verified_missing_fields': verified_missing_fields,
+            'conditional_price_products': conditional_price_count,
+            'verification_queue': vq,
+            'latest_scan': latest_scan,
+        }
+
+    def export_handoff_rows(self, *, campaign_id: int | None = None,
+                            verified_only: bool = True) -> list[dict[str, Any]]:
+        """只读扁平交接行（含结构化价格语义、条件价标记、销量口径与证据哈希）。"""
+        where = ['1=1']
+        args: list[Any] = []
+        if campaign_id is not None:
+            where.append('o.campaign_id=?')
+            args.append(int(campaign_id))
+        if verified_only:
+            where.append("p.identity_status='verified' AND p.item_id IS NOT NULL AND p.item_id<>''")
+        sql = f'''
+            SELECT o.id AS observation_id, o.campaign_id, o.run_id, o.observed_at,
+                   o.observation_kind, o.identity_status, o.brand_state,
+                   o.title_full, o.title_source, o.display_price_cents, o.display_price_label,
+                   o.display_price_status, o.display_price_reason, o.price_conditions_json,
+                   o.prices_json, o.discounts_json, o.sales_raw, o.sales_scope,
+                   o.fields_unknown_json, o.evidence_id, o.notes,
+                   p.id AS product_id, p.item_id, p.seller_id AS product_seller_id,
+                   s.slot AS shop_slot, s.name AS shop_name, s.shop_id, s.seller_id AS shop_seller_id,
+                   e.sha256 AS evidence_sha256, e.kind AS evidence_kind
+            FROM product_observations o
+            JOIN products p ON p.id = o.product_id
+            JOIN shops s ON s.id = p.shop_id
+            LEFT JOIN raw_evidence e ON e.id = o.evidence_id
+            WHERE {' AND '.join(where)}
+            ORDER BY o.observed_at, o.id
+        '''
+        out: list[dict[str, Any]] = []
+        for r in self.db.execute(sql, args):
+            row = dict(r)
+            notes = str(row.get('notes') or '')
+            p_status = str(row.get('display_price_status') or '') or self._note_kv(notes, 'price_status')
+            p_reason = str(row.get('display_price_reason') or '') or self._note_kv(notes, 'price_reason')
+            s_scope = str(row.get('sales_scope') or '') or self._note_kv(notes, 'sales_scope')
+            try:
+                prices = json.loads(row.get('prices_json') or '[]')
+            except Exception:
+                prices = []
+            try:
+                discounts = json.loads(row.get('discounts_json') or '[]')
+            except Exception:
+                discounts = []
+            try:
+                conditions = json.loads(row.get('price_conditions_json') or '[]')
+            except Exception:
+                conditions = []
+            if not conditions:
+                conditions = [c.get('label', '') for c in prices if c.get('conditional')]
+                for d in discounts:
+                    if d and d not in conditions:
+                        conditions.append(d)
+            try:
+                unknowns = json.loads(row.get('fields_unknown_json') or '[]')
+            except Exception:
+                unknowns = []
+            cents = row.get('display_price_cents')
+            yuan = None if cents is None else round(int(cents) / 100.0, 2)
+            out.append({
+                'observation_id': int(row['observation_id']),
+                'product_id': int(row['product_id']),
+                'item_id': row.get('item_id') or '',
+                'shop_slot': int(row['shop_slot']),
+                'shop_name': row.get('shop_name') or '',
+                'shop_id': row.get('shop_id') or '',
+                'seller_id': row.get('product_seller_id') or row.get('shop_seller_id') or '',
+                'campaign_id': int(row['campaign_id']),
+                'run_id': int(row['run_id']),
+                'observed_at': row.get('observed_at') or '',
+                'identity_status': row.get('identity_status') or '',
+                'brand_state': row.get('brand_state') or '',
+                'title_full': row.get('title_full') or '',
+                'title_source': row.get('title_source') or '',
+                'display_price_cents': cents,
+                'display_price_yuan': yuan,
+                'display_price_label': row.get('display_price_label') or '',
+                'display_price_status': p_status or ('unknown' if cents is None else 'ok'),
+                'display_price_reason': p_reason,
+                'is_conditional_price': bool(p_status == 'conditional'),
+                'display_price_not_transaction_price': True,
+                'price_conditions': conditions,
+                'prices': prices,
+                'discounts': discounts,
+                'sales_raw': row.get('sales_raw') or '',
+                'sales_scope': s_scope,
+                'fields_unknown': unknowns,
+                'evidence_id': row.get('evidence_id'),
+                'evidence_kind': row.get('evidence_kind') or '',
+                'evidence_sha256': row.get('evidence_sha256') or '',
+                'notes': notes,
+            })
+        return out

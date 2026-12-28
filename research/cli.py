@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import signal
 import sys
 from pathlib import Path
 
 from . import SCHEMA_VERSION, util
+from .device import load_local_account_config
 from .evidence import EvidenceStore, png_size
 from .store import IsolationError, Store, Store as _Store
 from .timing import TimingRecorder
@@ -85,24 +88,61 @@ def cmd_run(args) -> int:
         return 2
     from .device import AdbDevice
     store = _db(args)
+    stop_path = (Path(args.stop_file) if getattr(args, 'stop_file', '')
+                 else Path(args.db).resolve().with_suffix('.stop'))
+    target_account = load_local_account_config(getattr(args, 'account_config', '') or None)
     try:
         ev_dir = Path(args.evidence_dir) if args.evidence_dir else Path(args.db).resolve().parent / 'evidence'
         evidence = EvidenceStore(store, ev_dir)
         device = AdbDevice()
         r = runner_mod.Runner(store, evidence, device, stale_after_seconds=args.stale_seconds,
                               allow_cart_fallback=bool(args.allow_cart_fallback),
-                              legacy_list_capture=bool(getattr(args, 'legacy_capture', False)))
+                              legacy_list_capture=bool(getattr(args, 'legacy_capture', False)),
+                              stop_file=stop_path, target_account_label=target_account)
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM) if hasattr(signal, 'SIGTERM') else None
+
+        def _handle_stop(_signum, _frame):
+            r.request_stop()
+
+        try:
+            signal.signal(signal.SIGINT, _handle_stop)
+            if hasattr(signal, 'SIGTERM'):
+                signal.signal(signal.SIGTERM, _handle_stop)
+        except Exception:
+            pass
         mode = ('l1_list' if getattr(args, 'list_only', False)
                 else ('l1_only' if args.l1_only else 'l1_l2'))
-        summary = r.run(
-            args.campaign, args.shop, max_products=args.max_products,
-            max_seconds=args.max_seconds, mode=mode,
-            resume=not args.no_resume, direct_items=getattr(args, 'direct_item', None),
-            max_screens=getattr(args, 'max_screens', 200))
+        try:
+            summary = r.run(
+                args.campaign, args.shop, max_products=args.max_products,
+                max_seconds=args.max_seconds, mode=mode,
+                resume=not args.no_resume, direct_items=getattr(args, 'direct_item', None),
+                max_screens=getattr(args, 'max_screens', 200))
+        finally:
+            try:
+                signal.signal(signal.SIGINT, prev_int)
+                if prev_term is not None and hasattr(signal, 'SIGTERM'):
+                    signal.signal(signal.SIGTERM, prev_term)
+            except Exception:
+                pass
         print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
         return 0 if summary.get('status') in ('completed_slice',) else 3
     finally:
         store.close()
+
+
+def cmd_stop(args) -> int:
+    """发出协作式优雅停止信号（不强杀进程，采集程序在下一安全边界保存断点并退出）。"""
+    stop_path = (Path(args.stop_file) if getattr(args, 'stop_file', '')
+                 else Path(args.db).resolve().with_suffix('.stop'))
+    stop_path.parent.mkdir(parents=True, exist_ok=True)
+    stop_path.write_text(json.dumps({'requested_at': util.now_iso(), 'reason': 'cli_stop'},
+                                    ensure_ascii=False), encoding='utf-8')
+    print(json.dumps({'stop_file': str(stop_path), 'status': 'stop_requested',
+                      'note': '运行中的采集进程将在当前卡片/屏幕边界保存断点并安全退出'},
+                     ensure_ascii=False))
+    return 0
 
 
 def cmd_status(args) -> int:
@@ -125,7 +165,17 @@ def cmd_status(args) -> int:
         shops = [{'slot': s['slot'], 'name': s['name'], 'status': s['status'],
                   'verified': bool(s['verified']), 'verify_level': s['verify_level']}
                  for s in store.list_shops()]
+        progress = store.progress_snapshot(campaign_id=getattr(args, 'campaign', None))
+        notice = None
+        if str(args.db) != ':memory:':
+            notice_path = Path(args.db).resolve().parent / 'operator_notice.json'
+            if notice_path.is_file():
+                try:
+                    notice = json.loads(notice_path.read_text(encoding='utf-8'))
+                except Exception:
+                    notice = None
         payload = {'schema_version': store.schema_version(), 'shops': shops, 'runs': runs,
+                   'progress': progress, 'operator_notice': notice,
                    'note': 'status 只读；陈旧 running 需下次 run 启动时标 interrupted_unknown 并由 Owner 显式恢复'}
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -239,6 +289,72 @@ def cmd_reconcile(args) -> int:
         store.close()
 
 
+def cmd_export(args) -> int:
+    """只读导出扁平交接 CSV/JSON（供分析 Agent 消费，含结构化条件价与证据哈希）。"""
+    store = _db(args)
+    try:
+        rows = store.export_handoff_rows(
+            campaign_id=args.campaign, verified_only=not bool(args.include_unverified))
+        progress = store.progress_snapshot(campaign_id=args.campaign)
+        out_json = Path(args.out_json) if args.out_json else None
+        out_csv = Path(args.out_csv) if args.out_csv else None
+        payload = {
+            'schema': 'ecom-handoff/1',
+            'exported_at': util.now_iso(),
+            'db': str(Path(args.db).resolve()),
+            'campaign_id': args.campaign,
+            'verified_only': not bool(args.include_unverified),
+            'row_count': len(rows),
+            'progress': progress,
+            'semantics': {
+                'display_price_not_transaction_price': True,
+                'unknown_vs_zero': 'null/空串表示未知，0仅表示页面明确0元',
+                'conditional_price_note': 'display_price_status=conditional 为条件价（如店铺入会后/会员价），不等同成交价',
+            },
+            'rows': rows,
+        }
+        written: dict[str, Any] = {'row_count': len(rows), 'progress': progress}
+        if out_json:
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            data = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
+            out_json.write_bytes(data)
+            written['out_json'] = str(out_json.resolve())
+            written['out_json_sha256'] = util.sha256_bytes(data)
+        if out_csv:
+            out_csv.parent.mkdir(parents=True, exist_ok=True)
+            cols = [
+                'observation_id', 'product_id', 'item_id', 'shop_slot', 'shop_name',
+                'shop_id', 'seller_id', 'campaign_id', 'run_id', 'observed_at',
+                'identity_status', 'brand_state', 'title_full', 'title_source',
+                'display_price_cents', 'display_price_yuan', 'display_price_label',
+                'display_price_status', 'display_price_reason', 'is_conditional_price',
+                'display_price_not_transaction_price', 'price_conditions_json',
+                'prices_json', 'discounts_json', 'sales_raw', 'sales_scope',
+                'fields_unknown_json', 'evidence_id', 'evidence_kind', 'evidence_sha256',
+            ]
+            with out_csv.open('w', encoding='utf-8-sig', newline='') as f:
+                w = csv.DictWriter(f, fieldnames=cols)
+                w.writeheader()
+                for r in rows:
+                    w.writerow({
+                        **{k: ('' if r.get(k) is None else r.get(k)) for k in cols
+                           if not k.endswith('_json')},
+                        'price_conditions_json': json.dumps(r.get('price_conditions') or [], ensure_ascii=False),
+                        'prices_json': json.dumps(r.get('prices') or [], ensure_ascii=False),
+                        'discounts_json': json.dumps(r.get('discounts') or [], ensure_ascii=False),
+                        'fields_unknown_json': json.dumps(r.get('fields_unknown') or [], ensure_ascii=False),
+                    })
+            written['out_csv'] = str(out_csv.resolve())
+            written['out_csv_sha256'] = util.sha256_bytes(out_csv.read_bytes())
+        if not out_json and not out_csv:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(written, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        store.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='python -m research', description='M0.2-A L1/L2 核心采集 CLI（独立新库）')
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -290,15 +406,33 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--confirm-device', action='store_true')
     s.add_argument('--allow-cart-fallback', action='store_true',
                    help='仅在 Owner 确认“加入购物车”只打开规格面板、不写入加购后启用兜底入口')
+    s.add_argument('--stop-file', default='',
+                   help='协作式优雅停止标记文件路径（默认 <db>.stop）')
+    s.add_argument('--account-config', default='',
+                   help='Owner 本机目标账号配置文件路径（仅用于已认证会话内普通选择，不记录到日志）')
     s.add_argument('--stale-seconds', type=float, default=180.0)
     s.set_defaults(func=cmd_run)
 
-    s = sub.add_parser('status', help='查看店铺/运行状态（只读）')
+    s = sub.add_parser('stop', help='向运行中的采集进程发出优雅停止信号（在安全边界保存断点退出）')
     s.add_argument('--db', default=DEFAULT_DB)
+    s.add_argument('--stop-file', default='')
+    s.set_defaults(func=cmd_stop)
+
+    s = sub.add_parser('status', help='查看店铺/运行/进度/断点/人工通知状态（只读）')
+    s.add_argument('--db', default=DEFAULT_DB)
+    s.add_argument('--campaign', type=int, default=None)
     s.add_argument('--limit', type=int, default=20)
     s.add_argument('--stale-seconds', type=float, default=180.0)
     s.add_argument('--json', action='store_true')
     s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser('export', help='只读导出 CSV/JSON 扁平交接文件（含条件价与证据哈希）')
+    s.add_argument('--db', default=DEFAULT_DB)
+    s.add_argument('--campaign', type=int, default=None)
+    s.add_argument('--out-csv', default='')
+    s.add_argument('--out-json', default='')
+    s.add_argument('--include-unverified', action='store_true')
+    s.set_defaults(func=cmd_export)
 
     s = sub.add_parser('summary', help='输出一轮调查的 JSON 汇总（仅 verified + valid）')
     s.add_argument('--db', default=DEFAULT_DB)
