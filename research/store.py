@@ -703,9 +703,14 @@ class Store:
 
     def update_scan_resume(self, scan_id: int, *, run_id: int, status: str = 'in_progress') -> None:
         with self.db:
-            self.db.execute(
-                'UPDATE list_scans SET run_id=?, status=?, resume_used=1 WHERE id=?',
-                (run_id, status, scan_id))
+            if status == 'in_progress':
+                self.db.execute(
+                    "UPDATE list_scans SET run_id=?, status=?, resume_used=1, finished_at=NULL, stop_reason='' WHERE id=?",
+                    (run_id, status, scan_id))
+            else:
+                self.db.execute(
+                    'UPDATE list_scans SET run_id=?, status=?, resume_used=1 WHERE id=?',
+                    (run_id, status, scan_id))
 
     def record_list_screen(self, scan_id: int, *, screen_no: int, signature: str,
                            cards: list[dict], end_marker: bool, evidence_id: int,

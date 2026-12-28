@@ -251,6 +251,67 @@ def list_signature(lines) -> str:
     return '\x1f'.join(f'{util.compact(ln.text)}@{ln.x},{ln.y}' for ln in items)
 
 
+def build_cards_anchor(cards: list[dict]) -> list[dict[str, Any]]:
+    """从已解析列表卡片构造结构化屏内锚点（仅卡片内容与位置，不受搜索框轮播占位词影响）。"""
+    out: list[dict[str, Any]] = []
+    for c in cards or []:
+        out.append({
+            'card_key': str(c.get('card_key') or ''),
+            'col': str(c.get('col') or ''),
+            'title_raw': str(c.get('title_raw') or ''),
+            'title_norm': util.norm_label(c.get('title_raw', '')),
+            'price_cents': c.get('price_cents'),
+            'tap_y': int(c.get('tap_y') or 0),
+        })
+    return out
+
+
+def list_anchor_matches(saved_anchor: dict | None, cand_lines, shop: dict | None = None,
+                        *, max_y_delta: int = 25) -> tuple[bool, str]:
+    """严格判定当前列表页是否与已保存断点锚点处于同一静止屏。
+
+    1) 优先完全匹配 `screen_sig`；
+    2) 真机淘宝“全部宝贝”页顶部搜索框占位词会随时间轮播（如 y≈145 词条变化），
+       当 `screen_sig` 因非商品卡片噪声变化时，按结构化 `cards_anchor` 逐卡核对：
+       必须同时满足列表页特征、end_marker 一致、卡片数量一致、逐卡列(L/R)一致、
+       价格一致、标题兼容且纵向坐标偏差 <= max_y_delta 像素；任一不符均拒绝（fail-closed）。
+    """
+    anchor = saved_anchor if isinstance(saved_anchor, dict) else {}
+    saved_sig = str(anchor.get('screen_sig') or '')
+    cur_sig = list_signature(cand_lines)
+    if saved_sig and cur_sig == saved_sig:
+        return True, 'exact_sig'
+    saved_cards = anchor.get('cards_anchor') or []
+    if not saved_cards or not is_list_ocr(cand_lines):
+        return False, 'sig_mismatch'
+    if bool(anchor.get('end_marker')) != bool(list_end_marker(cand_lines)):
+        return False, 'end_marker_mismatch'
+    shop_cfg = shop or {'brand_target': ''}
+    cand_cards, _ = extract_list_cards(
+        cand_lines, shop_cfg, screen_no=anchor.get('screen_no'))
+    if len(cand_cards) != len(saved_cards):
+        return False, 'card_count_mismatch'
+    s_sorted = sorted(saved_cards, key=lambda x: (str(x.get('col') or ''), int(x.get('tap_y') or 0)))
+    c_sorted = sorted(cand_cards, key=lambda x: (str(x.get('col') or ''), int(x.get('tap_y') or 0)))
+    for sc, cc in zip(s_sorted, c_sorted):
+        if str(sc.get('col') or '') != str(cc.get('col') or ''):
+            return False, 'col_mismatch'
+        sp = sc.get('price_cents')
+        cp = cc.get('price_cents')
+        if (sp is None) != (cp is None):
+            return False, 'price_mismatch'
+        if sp is not None and int(sp) != int(cp):
+            return False, 'price_mismatch'
+        if abs(int(cc.get('tap_y') or 0) - int(sc.get('tap_y') or 0)) > int(max_y_delta):
+            return False, 'position_shifted'
+        sn = str(sc.get('title_norm') or util.norm_label(sc.get('title_raw', '')))
+        cn = util.norm_label(cc.get('title_raw', ''))
+        if not (sn and cn and (sn == cn or _titles_compatible(str(sc.get('title_raw') or sn),
+                                                             str(cc.get('title_raw') or cn)))):
+            return False, 'title_mismatch'
+    return True, 'cards_anchor_match'
+
+
 def extract_list_cards(lines, shop: dict, width: int = 1080, height: int = 2400,
                        screen_no: int | None = None) -> tuple[list[dict], int]:
     """从列表截图 OCR 行聚类出卡片（双列，标题在价格上方，销量同行/邻近）。

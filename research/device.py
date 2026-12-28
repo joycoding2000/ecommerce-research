@@ -165,6 +165,7 @@ class SafetyGate:
         self.last_info: dict[str, Any] | None = None
         self.last_activity_short = ''
         self.last_package = ''
+        self._preflight_ocr: Any = None
 
     @staticmethod
     def is_account_switch_activity(short: str, package: str = '') -> bool:
@@ -290,6 +291,8 @@ class SafetyGate:
         if self.blocked:
             self.post_block_calls += 1
             raise DeviceStopped('安全验证/访问限制后设备已锁死，拒绝后续动作：' + name)
+        if name in ('tap', 'swipe', 'drag_scroll', 'back', 'start_url'):
+            self._preflight_ocr = None
         self.call_count += 1
         try:
             return getattr(self.device, name)(*args, **kwargs)
@@ -302,9 +305,17 @@ class SafetyGate:
             raise
 
     def preflight_check(self):
+        self._preflight_ocr = None
         info = self._invoke('preflight_check')
+        self._preflight_ocr = getattr(self.device, '_last_preflight_ocr', None)
         self.check_activity_info(info, allow_selector_activity=True)
         return info
+
+    def consume_preflight_ocr(self):
+        """取出并清空 preflight 刚获取的只读 OCR 结果（任一设备动作后自动失效）。"""
+        res = self._preflight_ocr
+        self._preflight_ocr = None
+        return res
 
     def act_info(self):
         info = self._invoke('act_info')
@@ -369,6 +380,7 @@ class AdbDevice:
             raise ValueError('未找到 adb；请配置 ADB_PATH 或安装 Android Platform-Tools')
         core.ensure_single_device(self.adb)
         self.counters: dict[str, int] = {k: 0 for k in DEVICE_COUNTER_KEYS}
+        self._last_preflight_ocr: Any = None
 
     def _run(self, args: list[str], timeout: int = 25) -> bytes:
         try:
@@ -615,27 +627,32 @@ class AdbDevice:
         time.sleep(0.9)
         return True
 
-    def wait_detail_ui(self, timeout: float = 22.0) -> UI | None:
+    def wait_detail_ui(self, timeout: float = 22.0, *, skip_initial_act_check: bool = False) -> UI | None:
         """进入详情页后等待并取得可读 UI；视频页先切“图集”静态图以缩短 dump。
 
         仅出现底部按钮（加入购物车/领券购买）而价格/销量区尚未渲染时，有限等待最多 3 轮，
         避免在主价区域为空时过早返回半加载 XML。
+        skip_initial_act_check=True 仅用于调用方刚刚完成 _wait_detail_activity 确认 TTDetailActivity 后，
+        省略首轮 dump 前的一次重复 dumpsys（dump_ui 自身结束后仍强制执行 assert_not_blocked_activity）。
         """
         deadline = time.monotonic() + max(3.0, float(timeout))
         last: UI | None = None
         tried_gallery = False
         partial_polls = 0
+        first_iter = True
         primary_tokens = ('¥', '￥', '优惠后', '店铺入会后', '入会价', '优惠前',
                           '已售', '全网热销', '月销')
         while time.monotonic() < deadline:
-            info = self.act_info()
-            short = info.get('short', '')
-            if is_verify_activity(short):
-                raise AccessBlocked('安全验证页面：' + short)
-            if is_login_activity(short):
-                raise AccessBlocked('登录页面：' + short)
-            if short != ACTIVITY_DETAIL:
-                return last
+            if not (first_iter and skip_initial_act_check):
+                info = self.act_info()
+                short = info.get('short', '')
+                if is_verify_activity(short):
+                    raise AccessBlocked('安全验证页面：' + short)
+                if is_login_activity(short):
+                    raise AccessBlocked('登录页面：' + short)
+                if short != ACTIVITY_DETAIL:
+                    return last
+            first_iter = False
             ui = self.dump_ui(attempts=1)
             if ui is not None:
                 words = ui.words()
@@ -699,19 +716,21 @@ class AdbDevice:
         return extras
 
     def preflight_check(self) -> dict:
+        self._last_preflight_ocr = None
         info = self.assert_not_blocked_activity()
         try:
-            self.capture_ocr()
+            self._last_preflight_ocr = self.capture_ocr()
         except AccessBlocked:
             raise
         except Exception:
-            pass
+            self._last_preflight_ocr = None
         return info
 
     def start_url(self, url: str) -> None:
+        self.counters['start_url'] += 1
         self._text(['shell', 'am', 'start', '-a', 'android.intent.action.VIEW',
                     '-d', url, '-p', TAOBAO_PACKAGE])
-        time.sleep(1.5)
+        time.sleep(0.4)
 
     def tap(self, x: int, y: int) -> None:
         self.counters['tap'] += 1

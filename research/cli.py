@@ -98,7 +98,8 @@ def cmd_run(args) -> int:
         r = runner_mod.Runner(store, evidence, device, stale_after_seconds=args.stale_seconds,
                               allow_cart_fallback=bool(args.allow_cart_fallback),
                               legacy_list_capture=bool(getattr(args, 'legacy_capture', False)),
-                              stop_file=stop_path, target_account_label=target_account)
+                              stop_file=stop_path, target_account_label=target_account,
+                              item_interval_seconds=float(getattr(args, 'item_interval_seconds', 0.0) or 0.0))
         prev_int = signal.getsignal(signal.SIGINT)
         prev_term = signal.getsignal(signal.SIGTERM) if hasattr(signal, 'SIGTERM') else None
 
@@ -414,6 +415,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help='协作式优雅停止标记文件路径（默认 <db>.stop）')
     s.add_argument('--account-config', default='',
                    help='Owner 本机目标账号配置文件路径（仅用于已认证会话内普通选择，不记录到日志）')
+    s.add_argument('--item-interval-seconds', type=float, default=0.0,
+                   help='相邻两件商品详情访问之间的固定可选等待秒数（默认 0，无随机化；不替代平台合规规则，遇限制仍立即停止）')
     s.add_argument('--stale-seconds', type=float, default=180.0)
     s.set_defaults(func=cmd_run)
 

@@ -85,7 +85,8 @@ class Runner:
                  legacy_list_capture: bool = False,
                  stop_file: str | Path | None = None,
                  notice_file: str | Path | None = None,
-                 target_account_label: str | None = None):
+                 target_account_label: str | None = None,
+                 item_interval_seconds: float = 0.0):
         self.store = store
         self.evidence = evidence
         self.gate = (device if isinstance(device, SafetyGate)
@@ -94,6 +95,9 @@ class Runner:
         self.now_fn = now_fn
         self.sleep = sleep_fn
         self.stale_after_seconds = float(stale_after_seconds)
+        if float(item_interval_seconds) < 0:
+            raise ValueError('item_interval_seconds 不能为负数')
+        self.item_interval_seconds = float(item_interval_seconds)
         # “加入购物车”仅作为 Owner 已确认的无写入兜底：默认关闭，需显式开启
         self.allow_cart_fallback = bool(allow_cart_fallback)
         # L1 列表扫描对照/基线：True=旧式全屏 screencap -p OCR 路径；False=快速原始帧 gzip+裁剪路径
@@ -122,6 +126,25 @@ class Runner:
                 self.stop_file.unlink()
             except OSError:
                 pass
+
+    def _wait_item_interval(self, ctx: dict, timing: TimingRecorder, deadline: float) -> None:
+        """相邻两件商品详情访问之间的固定可选等待（确定性、无随机化、响应优雅停止与时限）。"""
+        total = float(self.item_interval_seconds)
+        if total <= 0.0 or int(ctx.get('products_processed', 0)) <= 0:
+            return
+        self._check_stop_requested()
+        if self.clock() >= deadline:
+            return
+        waited = 0.0
+        with timing.phase('page_wait', 'configured item interval'):
+            while waited < total:
+                self._check_stop_requested()
+                if self.clock() >= deadline:
+                    break
+                step = min(0.5, total - waited)
+                self.sleep(step)
+                waited += step
+        timing.counter('item_interval_waits')
 
     def _check_page(self, ctx: dict, info: dict | None, *, texts: list[str] | tuple[str, ...] = (),
                     is_list: bool = False) -> tuple[dict, bool]:
@@ -285,7 +308,12 @@ class Runner:
                     detail=f"product_id={item.get('product_id')} evidence_id={item.get('evidence_id')}",
                     now=self.now_fn())
             preflight_info = self.gate.preflight_check()
-            self._check_page(ctx, preflight_info)
+            preflight_ocr = self.gate.consume_preflight_ocr()
+            preflight_info, handled_pre_sel = self._check_page(ctx, preflight_info)
+            if handled_pre_sel:
+                preflight_ocr = None
+            ctx['preflight_info'] = preflight_info
+            ctx['preflight_ocr'] = preflight_ocr
             if mode == 'l1_list':
                 result = self._run_list_impl(
                     ctx, max_screens=max_screens, max_seconds=max_seconds,
@@ -615,12 +643,21 @@ class Runner:
         scan = store.get_resumable_scan(shop['id']) if resume else None
         resumed_in_place = False
         res = None
+        last_screen_info: dict | None = None
+        preflight_info = ctx.get('preflight_info')
+        preflight_ocr = ctx.pop('preflight_ocr', None)
         if scan:
             try:
-                info = check_safe_info(gate.act_info(), is_list=True)
+                info = (check_safe_info(preflight_info, is_list=True)
+                        if isinstance(preflight_info, dict) and preflight_info.get('short')
+                        else check_safe_info(gate.act_info(), is_list=True))
                 if info.get('short') == 'ShopActivity':
-                    with timing.phase('ocr_list', 'resume anchor OCR'):
-                        cand = gate.capture_ocr()
+                    if preflight_ocr is not None:
+                        cand = preflight_ocr
+                        preflight_ocr = None
+                    else:
+                        with timing.phase('ocr_list', 'resume anchor OCR'):
+                            cand = gate.capture_ocr()
                     info_after, handled_sel = self._check_ocr_page(ctx, cand, info=info, is_list=True)
                     if handled_sel:
                         info = info_after or check_safe_info(gate.act_info(), is_list=True)
@@ -628,12 +665,12 @@ class Runner:
                             cand = gate.capture_ocr()
                         self._check_ocr_page(ctx, cand, info=info, is_list=True)
                     anchor = json.loads(scan.get('anchor_json') or '{}')
-                    saved_sig = anchor.get('screen_sig') or ''
-                    cur_sig = parsing.list_signature(cand.lines)
-                    if (saved_sig and cur_sig == saved_sig and parsing.is_list_ocr(cand.lines)
+                    matched, match_kind = parsing.list_anchor_matches(anchor, cand.lines, shop)
+                    if (matched and parsing.is_list_ocr(cand.lines)
                             and self._shop_context_matches(info, cand, shop)):
                         resumed_in_place = True
                         res = cand
+                        last_screen_info = info
                         ctx['scan_id'] = int(scan['id'])
                         ctx['anchor_verified'] = True
                         ctx['resumed_scan_id'] = int(scan['id'])
@@ -641,8 +678,12 @@ class Runner:
                         store.update_scan_resume(scan['id'], run_id=run_id, status='in_progress')
                         timing.counter('scan_resumed_in_place')
                         store.record_run_event(run_id, 'scan_resume', unit_key=f"scan:{scan['id']}",
-                                               outcome='in_place', reason_code='anchor_match',
+                                               outcome='in_place', reason_code=match_kind,
                                                now=self.now_fn())
+                    else:
+                        # 保留当前只读 OCR 给下方“复用当前可信目标店铺”判定，避免重复截屏
+                        preflight_ocr = cand
+                        preflight_info = info
             except AccessBlocked:
                 raise
             except Exception:
@@ -651,16 +692,39 @@ class Runner:
             ctx['anchor_verified'] = False
             ctx['resumed_scan_id'] = None
             ctx['last_anchor'] = {}
-            # 2) 打开店铺并核对身份与店铺页 ID/卖家 ID
-            with timing.phase('navigation', 'open shop url'):
-                gate.start_url(shop['url'])
-            self.sleep(0.05)
-            shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
-            ctx['shop'] = shop
-            if check_limits_wall_only(self.clock(), deadline):
-                return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
-                        'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
-            res = self._enter_all_items(ctx, shop, timing)
+            # 2) 仅在新扫描（非断点失效后的重扫）时复用当前可信目标店铺/列表；
+            # 若已有旧扫描但锚点失效（说明当前可能停在列表中间某屏），必须通过正常导航回到店铺顶部重扫，防止漏采前屏。
+            reused = (self._try_reuse_current_shop(
+                ctx, shop, timing, campaign_id, run_id,
+                preflight_info=preflight_info, preflight_ocr=preflight_ocr)
+                if scan is None else None)
+            if reused is not None:
+                shop, reused_res, reused_info, is_list_ready = reused
+                ctx['shop'] = shop
+                if check_limits_wall_only(self.clock(), deadline):
+                    return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                            'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+                if is_list_ready:
+                    res = reused_res
+                    last_screen_info = reused_info
+                else:
+                    res = self._enter_all_items(ctx, shop, timing, initial_res=reused_res,
+                                                initial_info=reused_info)
+                    last_screen_info = ctx.pop('_last_list_info', None)
+            else:
+                # 正常导航打开店铺并核对身份与店铺页 ID/卖家 ID
+                with timing.phase('navigation', 'open shop url'):
+                    gate.start_url(shop['url'])
+                self.sleep(0.05)
+                shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
+                ctx['shop'] = shop
+                if check_limits_wall_only(self.clock(), deadline):
+                    return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                            'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+                res = self._enter_all_items(ctx, shop, timing,
+                                            initial_res=ctx.pop('_last_shop_ocr', None),
+                                            initial_info=ctx.pop('_last_shop_info', None))
+                last_screen_info = ctx.pop('_last_list_info', None)
             old_scan_id = int(scan['id']) if scan else None
             if scan:
                 store.finish_list_scan(
@@ -690,12 +754,16 @@ class Runner:
                 if res is None:
                     with timing.phase('ocr_list', 'list screen OCR'):
                         res = gate.capture_ocr()
-                _, handled_sel = self._check_ocr_page(ctx, res, is_list=True)
+                    last_screen_info = None
+                _, handled_sel = self._check_ocr_page(ctx, res, info=last_screen_info, is_list=True)
                 if handled_sel:
                     with timing.phase('ocr_list', 'list screen OCR'):
                         res = gate.capture_ocr()
+                    last_screen_info = None
                     self._check_ocr_page(ctx, res, is_list=True)
-                info = check_safe_info(gate.act_info(), texts=_ocr_texts(res), is_list=True)
+                raw_info = last_screen_info if last_screen_info is not None else gate.act_info()
+                last_screen_info = None
+                info = check_safe_info(raw_info, texts=_ocr_texts(res), is_list=True)
                 if info.get('short') == 'TTDetailActivity':
                     raise RuntimeError('列表扫描时意外处于详情页')
                 # 先写原始 OCR 证据并提交，再解析
@@ -725,7 +793,8 @@ class Runner:
                 if rec['repeat_cards']:
                     timing.counter('repeat_card_skipped', rec['repeat_cards'])
                 anchor = {'screen_no': screen_no, 'screen_sig': parsing.list_signature(res.lines),
-                          'end_marker': end_marker}
+                          'end_marker': end_marker,
+                          'cards_anchor': parsing.build_cards_anchor(cards_parsed)}
                 store.update_scan_anchor(scan_id, anchor=anchor)
                 ctx['last_anchor'] = anchor
                 store.heartbeat_run(run_id, now=self.now_fn(), steps_delta=1,
@@ -735,6 +804,7 @@ class Runner:
                 end_marker = parsing.list_end_marker(res.lines)
                 anchor = json.loads((store.get_list_scan(scan_id) or {}).get('anchor_json') or '{}')
                 ctx['last_anchor'] = anchor
+                last_screen_info = None
 
             # 当前屏待处理卡：新卡 + 原地可信锚点续扫时实际消费待核实/失败队列
             screen_rows = [dict(r) for r in store.db.execute(
@@ -750,6 +820,12 @@ class Runner:
                 pending_cards = [c for c in screen_rows if c['status'] == 'pending']
             for card in pending_cards:
                 self._check_stop_requested()
+                if check_limits():
+                    store.update_scan_anchor(scan_id, anchor=anchor)
+                    return {'status': 'completed_slice', 'stop_code': 'slice_limit',
+                            'stop_detail': '达到切片商品数/时限上限，保留列表断点',
+                            'scan_id': scan_id, 'scan_status': 'in_progress'}
+                self._wait_item_interval(ctx, timing, deadline)
                 if check_limits():
                     store.update_scan_anchor(scan_id, anchor=anchor)
                     return {'status': 'completed_slice', 'stop_code': 'slice_limit',
@@ -825,9 +901,10 @@ class Runner:
                         cand = gate.capture_ocr()
                     self._check_ocr_page(ctx, cand, is_list=True)
                 timing.counter('list_ocr_after_swipe')
-                check_safe_info(gate.act_info(), texts=_ocr_texts(cand), is_list=True)
+                info_after_swipe = check_safe_info(gate.act_info(), texts=_ocr_texts(cand), is_list=True)
                 if parsing.list_advanced(before_res.lines, cand.lines, shop):
                     advanced_res = cand
+                    last_screen_info = info_after_swipe
                     break
                 timing.counter('empty_scroll')
                 store.record_run_event(run_id, 'list_no_progress', unit_key=f'scan:{scan_id}',
@@ -860,17 +937,95 @@ class Runner:
             return True
         return False
 
+    def _try_reuse_current_shop(self, ctx: dict, shop: dict, timing: TimingRecorder,
+                                campaign_id: int, run_id: int, *,
+                                preflight_info: dict | None,
+                                preflight_ocr: Any) -> tuple[dict, Any, dict, bool] | None:
+        """若当前已处于可信目标店铺（含已处于“全部宝贝”列表），严格核验身份后复用，避免无条件重开 URL。
+
+        安全与真实性红线：
+        - 仅在已取得当前 ShopActivity 元信息与只读 OCR 时评估；未知店铺/未知页面/ID 冲突绝不跳过核验；
+        - 列表页顶部店铺名折叠时，必须要求 Intent 的 shopId 或 sellerId 与配置显式一致且无冲突；
+        - 复用仍落库 `shop_identity` 原始证据并更新 `shops` 校验状态。
+        """
+        if not isinstance(preflight_info, dict) or preflight_info.get('short') != 'ShopActivity':
+            return None
+        if preflight_ocr is None:
+            return None
+        info = dict(preflight_info)
+        cand = preflight_ocr
+        is_list_cand = parsing.is_list_ocr(cand.lines)
+        info_after, handled_ocr = self._check_ocr_page(ctx, cand, info=info, is_list=is_list_cand)
+        if handled_ocr:
+            info = info_after or self._check_page(ctx, self.gate.act_info(), is_list=is_list_cand)[0]
+            with timing.phase('ocr_list', 'current shop context OCR'):
+                cand = self.gate.capture_ocr()
+            is_list_cand = parsing.is_list_ocr(cand.lines)
+            self._check_ocr_page(ctx, cand, info=info, is_list=is_list_cand)
+        if info.get('short') != 'ShopActivity':
+            return None
+        ids = parsing.parse_shop_intent(info.get('intent', ''))
+        page_shop_id = ids.get('shop_id', '')
+        page_seller_id = ids.get('seller_id', '')
+        # 任一配置 ID 与当前页面冲突 -> 拒绝复用，回退到正常 start_url 导航
+        if shop.get('shop_id') and page_shop_id and str(shop['shop_id']) != page_shop_id:
+            return None
+        if shop.get('seller_id') and page_seller_id and str(shop['seller_id']) != page_seller_id:
+            return None
+        joined = _ocr_joined(cand)
+        name_ok = bool(shop.get('name') and util.norm_label(shop['name']) in util.norm_label(joined))
+        shop_id_match = bool(shop.get('shop_id') and page_shop_id and str(shop['shop_id']) == page_shop_id)
+        seller_id_match = bool(shop.get('seller_id') and page_seller_id and str(shop['seller_id']) == page_seller_id)
+        if not (name_ok or (is_list_cand and (shop_id_match or seller_id_match))):
+            return None
+        final_shop_id = shop.get('shop_id') or page_shop_id
+        final_seller_id = shop.get('seller_id') or page_seller_id
+        if name_ok and (final_shop_id or final_seller_id):
+            status, verified, level = 'verified', True, 'name_and_intent_id'
+        elif is_list_cand and (shop_id_match or seller_id_match):
+            status, verified, level = 'verified', True, 'intent_id_and_list_context'
+        else:
+            status, verified, level = 'name_only', False, 'name_only'
+        payload = {
+            'slot': shop['slot'], 'configured_name': shop['name'], 'configured_shop_id': shop.get('shop_id', ''),
+            'configured_seller_id': shop.get('seller_id', ''), 'page_shop_id': page_shop_id,
+            'page_seller_id': page_seller_id, 'name_matched': name_ok,
+            'list_context_matched': bool(is_list_cand), 'reused_current_context': True,
+            'activity_short': info.get('short', ''), 'verify_status': status,
+            'verify_level': level,
+            'note': '当前已在目标店铺页/全部宝贝列表：核对店铺名或配置 Intent shopId/sellerId 一致后复用，未无条件重开外部 URL',
+        }
+        with timing.phase('db_commit', 'shop verification evidence'):
+            ev_id = self.evidence.record_json(
+                'shop_identity', payload, source='shop_page_reuse_ocr_and_intent',
+                campaign_id=campaign_id, run_id=run_id, shop_id=shop['id'],
+                note='店铺身份确认证据（复用当前可信店铺上下文）')
+            self.store.update_shop_verification(
+                shop['id'], shop_id=final_shop_id, seller_id=final_seller_id, status=status,
+                verified=verified, verify_level=level, evidence=payload, evidence_id=ev_id)
+        timing.counter('shop_context_reused')
+        timing.counter('shop_verified' if verified else 'shop_name_only')
+        self.store.record_run_event(
+            run_id, 'shop_context_reuse', unit_key=f"shop:{shop['slot']}",
+            outcome='list_reused' if is_list_cand else 'shop_home_reused',
+            reason_code=level, detail=f"shop_id={final_shop_id} seller_id={final_seller_id}",
+            now=self.now_fn())
+        updated = self.store.get_shop(shop['slot'])
+        return (updated or shop), cand, info, bool(is_list_cand)
+
     def _verify_shop(self, ctx: dict, shop: dict, timing, campaign_id: int, run_id: int) -> dict:
         gate = self.gate
         info: dict = {}
         name_ok = False
         joined = ''
+        last_res = None
         for i in range(8):
             self._check_stop_requested()
             info, handled_sel = self._check_page(ctx, gate.act_info())
             short = info.get('short', '')
             with timing.phase('ocr_list', 'shop page OCR'):
                 res = gate.capture_ocr()
+            last_res = res
             info_after, handled_ocr = self._check_ocr_page(ctx, res, info=info, is_list=False)
             if handled_ocr:
                 info = info_after or info
@@ -927,20 +1082,31 @@ class Runner:
                 shop['id'], shop_id=final_shop_id, seller_id=final_seller_id, status=status,
                 verified=verified, verify_level=level, evidence=payload, evidence_id=ev_id)
         timing.counter('shop_verified' if verified else 'shop_name_only')
+        ctx['_last_shop_ocr'] = last_res
+        ctx['_last_shop_info'] = info
         updated = self.store.get_shop(shop['slot'])
         return updated or shop
 
-    def _enter_all_items(self, ctx: dict, shop: dict, timing) -> Any:
+    def _enter_all_items(self, ctx: dict, shop: dict, timing, *,
+                         initial_res: Any = None, initial_info: dict | None = None) -> Any:
         gate = self.gate
         for attempt in range(6):
             self._check_stop_requested()
-            info, _ = self._check_page(ctx, gate.act_info())
-            with timing.phase('ocr_list', 'gate list OCR'):
-                res = gate.capture_ocr()
+            if attempt == 0 and initial_res is not None:
+                info = (self._check_page(ctx, initial_info)[0]
+                        if isinstance(initial_info, dict) and initial_info.get('short')
+                        else self._check_page(ctx, gate.act_info())[0])
+                res = initial_res
+            else:
+                info, _ = self._check_page(ctx, gate.act_info())
+                with timing.phase('ocr_list', 'gate list OCR'):
+                    res = gate.capture_ocr()
             _, handled_ocr = self._check_ocr_page(ctx, res, info=info)
             if handled_ocr:
+                initial_res = None
                 continue
             if parsing.is_list_ocr(res.lines):
+                ctx['_last_list_info'] = info
                 return res
             target = None
             for ln in res.lines:
@@ -1003,7 +1169,8 @@ class Runner:
         timing.counter('list_screen_persisted')
         if rec['repeat_cards']:
             timing.counter('repeat_card_skipped', rec['repeat_cards'])
-        anchor = {'screen_no': screen_no, 'screen_sig': signature, 'end_marker': bool(end_marker)}
+        anchor = {'screen_no': screen_no, 'screen_sig': signature, 'end_marker': bool(end_marker),
+                  'cards_anchor': parsing.build_cards_anchor(cards)}
         self.store.update_scan_anchor(scan_id, anchor=anchor)
         self.store.heartbeat_run(run_id, now=self.now_fn(), steps_delta=1,
                                  last_unit_key=f'list_screen:{screen_no}')
@@ -1073,12 +1240,20 @@ class Runner:
         scan = store.get_resumable_scan(shop['id']) if resume else None
         resumed_in_place = False
         res = None
+        preflight_info = ctx.get('preflight_info')
+        preflight_ocr = ctx.pop('preflight_ocr', None)
         if scan:
             try:
-                info = self._list_check_info(ctx)
+                info = (self._check_page(ctx, preflight_info, is_list=True)[0]
+                        if isinstance(preflight_info, dict) and preflight_info.get('short')
+                        else self._list_check_info(ctx))
                 if info.get('short') == 'ShopActivity':
-                    with timing.phase('ocr_list', 'resume anchor OCR'):
-                        cand = gate.capture_ocr_fast() if not self.legacy_list_capture else gate.capture_ocr()
+                    if preflight_ocr is not None:
+                        cand = preflight_ocr
+                        preflight_ocr = None
+                    else:
+                        with timing.phase('ocr_list', 'resume anchor OCR'):
+                            cand = gate.capture_ocr_fast() if not self.legacy_list_capture else gate.capture_ocr()
                     info_after, handled_sel = self._check_ocr_page(ctx, cand, info=info, is_list=True)
                     if handled_sel:
                         info = info_after or self._list_check_info(ctx)
@@ -1086,9 +1261,8 @@ class Runner:
                             cand = gate.capture_ocr_fast() if not self.legacy_list_capture else gate.capture_ocr()
                         self._check_ocr_page(ctx, cand, info=info, is_list=True)
                     anchor_saved = json.loads(scan.get('anchor_json') or '{}')
-                    saved_sig = anchor_saved.get('screen_sig') or ''
-                    cur_sig = parsing.list_signature(cand.lines)
-                    if (saved_sig and cur_sig == saved_sig and parsing.is_list_ocr(cand.lines)
+                    matched, match_kind = parsing.list_anchor_matches(anchor_saved, cand.lines, shop)
+                    if (matched and parsing.is_list_ocr(cand.lines)
                             and self._shop_context_matches(info, cand, shop)):
                         resumed_in_place = True
                         res = cand
@@ -1097,22 +1271,40 @@ class Runner:
                         store.update_scan_resume(scan['id'], run_id=run_id, status='in_progress')
                         timing.counter('scan_resumed_in_place')
                         store.record_run_event(run_id, 'scan_resume', unit_key=f"scan:{scan['id']}",
-                                               outcome='in_place', reason_code='anchor_match',
+                                               outcome='in_place', reason_code=match_kind,
                                                now=self.now_fn())
+                    else:
+                        preflight_ocr = cand
+                        preflight_info = info
             except AccessBlocked:
                 raise
             except Exception:
                 resumed_in_place = False
         if not resumed_in_place:
-            with timing.phase('navigation', 'open shop url'):
-                gate.start_url(shop['url'])
-            self.sleep(0.05)
-            shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
-            ctx['shop'] = shop
-            if check_limits_wall_only(self.clock(), deadline):
-                return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
-                        'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
-            res = self._enter_all_items(ctx, shop, timing)
+            reused = (self._try_reuse_current_shop(
+                ctx, shop, timing, campaign_id, run_id,
+                preflight_info=preflight_info, preflight_ocr=preflight_ocr)
+                if scan is None else None)
+            if reused is not None:
+                shop, reused_res, reused_info, is_list_ready = reused
+                ctx['shop'] = shop
+                if check_limits_wall_only(self.clock(), deadline):
+                    return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                            'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+                res = reused_res if is_list_ready else self._enter_all_items(
+                    ctx, shop, timing, initial_res=reused_res, initial_info=reused_info)
+            else:
+                with timing.phase('navigation', 'open shop url'):
+                    gate.start_url(shop['url'])
+                self.sleep(0.05)
+                shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
+                ctx['shop'] = shop
+                if check_limits_wall_only(self.clock(), deadline):
+                    return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                            'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+                res = self._enter_all_items(ctx, shop, timing,
+                                            initial_res=ctx.pop('_last_shop_ocr', None),
+                                            initial_info=ctx.pop('_last_shop_info', None))
             old_scan_id = int(scan['id']) if scan else None
             if scan:
                 store.finish_list_scan(
@@ -1287,6 +1479,10 @@ class Runner:
             if self.clock() >= deadline:
                 return {'status': 'completed_slice', 'stop_code': 'time_limit',
                         'stop_detail': '切片时限到达，定向商品未全部处理完', 'scan_id': None}
+            self._wait_item_interval(ctx, timing, deadline)
+            if self.clock() >= deadline:
+                return {'status': 'completed_slice', 'stop_code': 'time_limit',
+                        'stop_detail': '切片时限到达，定向商品未全部处理完', 'scan_id': None}
             url = f'https://item.taobao.com/item.htm?id={item_id}'
             outcome = self._process_card(ctx, None, shop, mode, timing, 0,
                                          direct_url=url, direct_key=item_id)
@@ -1454,7 +1650,6 @@ class Runner:
                 with timing.phase('navigation', 'tap list card'):
                     gate.tap(int(card.get('tap_x') or 0), int(card.get('tap_y') or 0))
                 timing.counter('detail_open_attempt')
-            self.sleep(0.35)
             info = self._wait_detail_activity(ctx)
             if info.get('short') != 'TTDetailActivity':
                 store.record_run_event(run_id, 'detail_open_attempt', unit_key=unit_key,
@@ -1464,7 +1659,7 @@ class Runner:
                 continue
             with timing.phase('xml_dump', 'detail xml dump'):
                 if hasattr(gate.device, 'wait_detail_ui'):
-                    ui = gate.wait_detail_ui(22.0)
+                    ui = gate.wait_detail_ui(22.0, skip_initial_act_check=True)
                 else:
                     ui = gate.dump_ui()
             if ui is None:
@@ -1824,8 +2019,11 @@ class Runner:
         """
         gate = self.gate
         last_error = ''
+        next_info: dict | None = None
         for attempt in range(4):
-            info, _ = self._check_page(ctx, gate.act_info())
+            raw_info = next_info if next_info is not None else gate.act_info()
+            next_info = None
+            info, _ = self._check_page(ctx, raw_info)
             short = info.get('short', '')
             if short == 'ShopActivity':
                 res = None
@@ -1845,8 +2043,8 @@ class Runner:
                     return res
                 # 正常店铺首页/弹层：先走“全部宝贝”入口；失败则有限安全返回关闭弹层后重试
                 try:
-                    entered = self._enter_all_items(ctx, shop, timing)
-                    info2 = gate.act_info()
+                    entered = self._enter_all_items(ctx, shop, timing, initial_res=res, initial_info=info)
+                    info2 = ctx.pop('_last_list_info', None) or gate.act_info()
                     if (parsing.is_list_ocr(entered.lines)
                             and self._shop_context_matches(info2, entered, shop)):
                         return entered
@@ -1861,15 +2059,15 @@ class Runner:
                         with timing.phase('navigation', 'dismiss shop overlay/back'):
                             gate.back()
                         timing.counter('back')
-                        self.sleep(0.45)
-                        self._wait_short_activity(('ShopActivity', 'TTDetailActivity'), tries=6)
+                        self.sleep(0.25)
+                        next_info = self._wait_short_activity(('ShopActivity',), tries=8)
                     except AccessBlocked:
                         raise
                     except Exception as exc:
                         last_error = f'{type(exc).__name__}: {exc}'
                     continue
                 break
-            # 仍在详情/弹层/其它临时页面：只做有限次正常返回，不盲点坐标
+            # 仍在详情/弹层/其它临时页面：只做有限次正常返回，等待实际回到 ShopActivity（避免 TTDetailActivity 立即返回触发双按返回）
             try:
                 with timing.phase('navigation', 'back to list'):
                     gate.back()
@@ -1878,9 +2076,9 @@ class Runner:
                 raise
             except Exception as exc:
                 last_error = f'{type(exc).__name__}: {exc}'
-            self.sleep(0.45)
+            self.sleep(0.25)
             try:
-                self._wait_short_activity(('ShopActivity', 'TTDetailActivity'), tries=6)
+                next_info = self._wait_short_activity(('ShopActivity',), tries=8)
             except AccessBlocked:
                 raise
             except Exception as exc:
