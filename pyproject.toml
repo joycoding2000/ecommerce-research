@@ -1,0 +1,17 @@
+[tool.pytest.ini_options]
+norecursedirs = [
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "artifacts",
+    "__pycache__",
+    "data",
+    "*.egg",
+    "_darcs",
+    "build",
+    "CVS",
+    "dist",
+    "node_modules",
+    "{arch}",
+]
