@@ -100,9 +100,34 @@ _REL_DAY_WORD_RE = re.compile(r'今天|昨天|前天')
 _PARAM_LINE_RE = re.compile(r'^(?P<key>[^:：]{1,16})\s*[:：]\s*(?P<val>.{1,120})$')
 
 
+_INTERACTION_ICONS = '凸凹曰日口回'
+_TRAILING_INTERACTION_RE = re.compile(
+    r'(?P<suffix>(?:[' + _INTERACTION_ICONS + r']\s*\d+){2,})\s*$'
+)
+
+
+def strip_trailing_interaction_suffix(text: Any, *, max_suffix_len: int = 16,
+                                      min_body_len: int = 4) -> str:
+    """确定性剥离评价末尾粘连的互动行图标后缀（如“凸17曰6”）。
+
+    仅剥离：NFKC 规范化后位于末尾、由封闭白名单图标字形 [凸凹曰日口回]+数字
+    组成且至少 2 组、后缀总长 <= max_suffix_len、剩余正文 >= min_body_len 的粘连后缀。
+    不匹配 175/96A、120g、90% 等合法规格/数值；单组歧义保留。
+    """
+    raw = str(text or '')
+    s = util.nfkc(raw)
+    m = _TRAILING_INTERACTION_RE.search(s)
+    if m:
+        suffix = re.sub(r'\s+', '', m.group('suffix'))
+        body = s[:m.start()].rstrip()
+        if len(suffix) <= int(max_suffix_len) and len(body) >= int(min_body_len):
+            return body
+    return raw.strip()
+
+
 def mask_review_text(text: Any, *, max_len: int = 500) -> str:
-    """评价文本脱敏：去除链接/邮箱/手机号/@提及/长数字/收货信息；不解析昵称。"""
-    s = str(text or '')
+    """评价文本脱敏：先剥离末尾互动行后缀，再去除链接/邮箱/手机号/@提及/长数字/收货信息；不解析昵称。"""
+    s = strip_trailing_interaction_suffix(text)
     s = re.sub(r'https?://\S+|www\.\S+', '[链接已脱敏]', s)
     s = re.sub(r'[\w.+-]+@[\w-]+\.[\w.-]+', '[邮箱已脱敏]', s)
     s = re.sub(r'(?<!\d)1[3-9]\d{9}(?!\d)', '[手机号已脱敏]', s)

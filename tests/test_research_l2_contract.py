@@ -138,6 +138,37 @@ class ProductParametersLogicTests(unittest.TestCase):
         self.assertEqual(nc['article_no_state'], 'not_collected')
 
 
+class ReviewTrailingInteractionTests(unittest.TestCase):
+    def test_strips_trailing_interaction_suffix_and_merges_dedup_key(self):
+        with_suffix = l2_parsing.normalize_review_card(
+            text='质量很好面料舒服凸17曰6', spec='黑色；L', captured_at=ANCHOR)
+        clean = l2_parsing.normalize_review_card(
+            text='质量很好面料舒服', spec='黑色；L', captured_at=ANCHOR)
+        self.assertEqual(with_suffix['text_masked'], '质量很好面料舒服')
+        self.assertEqual(with_suffix['dedup_key'], clean['dedup_key'])
+        self.assertEqual(
+            l2_parsing.strip_trailing_interaction_suffix('物流很快包装完好 凸１７曰６'),
+            '物流很快包装完好')
+
+    def test_legal_specs_and_numbers_are_not_stripped(self):
+        for raw in ('身高175/96A 体重120g 含绒90%', '尺码175/96A', '充绒量120g', '含绒量90%'):
+            self.assertEqual(l2_parsing.strip_trailing_interaction_suffix(raw), raw)
+            card = l2_parsing.normalize_review_card(text=raw, captured_at=ANCHOR)
+            self.assertEqual(card['text_masked'], raw)
+
+    def test_single_group_ambiguity_is_kept(self):
+        raw = '版型偏小凸17'
+        self.assertEqual(l2_parsing.strip_trailing_interaction_suffix(raw), raw)
+        self.assertEqual(
+            l2_parsing.normalize_review_card(text=raw, captured_at=ANCHOR)['text_masked'], raw)
+
+    def test_overlong_suffix_or_too_short_body_is_kept(self):
+        too_long = '质量很好凸11曰22口33回44凸55凹66'
+        self.assertEqual(l2_parsing.strip_trailing_interaction_suffix(too_long), too_long)
+        short_body = '好凸17曰6'
+        self.assertEqual(l2_parsing.strip_trailing_interaction_suffix(short_body), short_body)
+
+
 class StoreL2ContractTests(unittest.TestCase):
     def test_review_dedup_per_product_requires_evidence_and_append_only(self):
         store, cid, shop_id, rid, pid, ev = seed_store()

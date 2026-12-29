@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+import human
 from ui import AccessBlocked, BLOCK_RE
 
 from . import parsing, sku, util
@@ -1647,6 +1648,8 @@ class Runner:
                     gate.start_url(direct_url)
                 timing.counter('detail_open_attempt')
             else:
+                # App 内列表点卡：点卡前自然阅读停顿（受 ECOM_HUMAN_SCALE 控制，测试=0 无等待）
+                human.pause(1.2, 2.8)
                 with timing.phase('navigation', 'tap list card'):
                     gate.tap(int(card.get('tap_x') or 0), int(card.get('tap_y') or 0))
                 timing.counter('detail_open_attempt')
@@ -1657,6 +1660,8 @@ class Runner:
                                        detail=f"attempt={attempt + 1} activity={info.get('short', '')}",
                                        now=self.now_fn())
                 continue
+            # 进入详情页后自然阅读停留（受 ECOM_HUMAN_SCALE 控制，测试=0 无等待）
+            human.pause(1.6, 3.4)
             with timing.phase('xml_dump', 'detail xml dump'):
                 if hasattr(gate.device, 'wait_detail_ui'):
                     ui = gate.wait_detail_ui(22.0, skip_initial_act_check=True)
@@ -1986,6 +1991,8 @@ class Runner:
             res_back = None
         else:
             res_back = self._return_to_list(ctx, shop, timing)
+            # 访问若干件后按概率短暂微休息（受 ECOM_HUMAN_SCALE 控制，测试=0 无等待）
+            human.micro_break_if_due(int(ctx.get('products_processed', 0)) + 1)
         unit_ms = int(round((self.clock() - t0) * 1000))
         l2_row = None
         if l2_summary and l2_summary.get('session_id'):

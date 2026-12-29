@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Iterable
 import json
 
+import human
 from ui import AccessBlocked, BLOCK_RE, UI, parse_ui
 
 TAOBAO_PACKAGE = 'com.taobao.taobao'
@@ -733,14 +734,28 @@ class AdbDevice:
         time.sleep(0.4)
 
     def tap(self, x: int, y: int) -> None:
+        """拟人点击：落指前停顿 + ±5px 坐标抖动 + 抬手后短停顿；SCALE=0 时零抖动/零等待。"""
         self.counters['tap'] += 1
+        humanized = human.scale() > 0
+        if humanized:
+            human.pause(0.25, 0.75)
+            x, y = human.jitter(x, y, 5)
         self._text(['shell', 'input', 'tap', str(int(x)), str(int(y))])
+        if humanized:
+            human.pause(0.2, 0.5)
         time.sleep(0.35)
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: int = 420) -> None:
+        """拟人滑动：起点/终点/时长微小随机抖动 + 滑前滑后停顿；SCALE=0 时零抖动/零等待。"""
         self.counters['swipe'] += 1
+        humanized = human.scale() > 0
+        if humanized:
+            x1, y1, x2, y2, duration = human.swipe_params(x1, y1, x2, y2, duration)
+            human.pause(0.3, 0.8)
         self._text(['shell', 'input', 'swipe', str(int(x1)), str(int(y1)),
                     str(int(x2)), str(int(y2)), str(int(duration))])
+        if humanized:
+            human.pause(0.35, 0.8)
         time.sleep(0.5)
 
     def drag_scroll(self, x: int = 540, y1: int = 1900, y2: int = 800,
@@ -750,9 +765,16 @@ class AdbDevice:
         抬手前停顿使抬手速度为零，不产生惯性 fling：手势结束后的页面位置即为最终静止位置
         （实测抬手后立即两次 OCR 结果一致），无需再等固定 fling 静置；滚动位移=手指位移，
         便于保证相邻屏重叠连续性。只发送普通触摸滑动，不点击任何元素。
+        SCALE>0 时起止点/时长带微小随机抖动并加入自然短停顿；SCALE=0 时零抖动/零等待。
         """
         self.counters['swipe'] += 1
         self.counters['drag_scroll'] = self.counters.get('drag_scroll', 0) + 1
+        humanized = human.scale() > 0
+        duration = 420
+        if humanized:
+            x, y1, x2, y2, duration = human.swipe_params(x, y1, x, y2, duration)
+            x1 = x2 = x
+            human.pause(0.25, 0.6)
         x, y1, y2 = int(x), int(y1), int(y2)
         mids = [int(round(y1 + (y2 - y1) * k / 3.0)) for k in (1, 2)]
         cmd = '; '.join([
@@ -764,10 +786,14 @@ class AdbDevice:
             f'input motionevent UP {x} {y2}',
         ])
         self._text(['shell', cmd], timeout=25)
+        if humanized:
+            human.pause(0.3, 0.7)
         time.sleep(0.05)
 
     def back(self) -> None:
+        """拟人返回：返回前加入自然随机短停顿；SCALE=0 时零等待。"""
         self.counters['back'] += 1
+        human.pause(0.35, 0.9)
         self._text(['shell', 'input', 'keyevent', '4'])
         time.sleep(0.4)
 
