@@ -1011,6 +1011,7 @@ class Runner:
             outcome='list_reused' if is_list_cand else 'shop_home_reused',
             reason_code=level, detail=f"shop_id={final_shop_id} seller_id={final_seller_id}",
             now=self.now_fn())
+        ctx['shop_context_verified'] = True
         updated = self.store.get_shop(shop['slot'])
         return (updated or shop), cand, info, bool(is_list_cand)
 
@@ -1085,6 +1086,7 @@ class Runner:
         timing.counter('shop_verified' if verified else 'shop_name_only')
         ctx['_last_shop_ocr'] = last_res
         ctx['_last_shop_info'] = info
+        ctx['shop_context_verified'] = True
         updated = self.store.get_shop(shop['slot'])
         return updated or shop
 
@@ -2045,15 +2047,18 @@ class Runner:
                     raise
                 except Exception as exc:
                     last_error = f'{type(exc).__name__}: {exc}'
+                # 本轮已核验当前店铺上下文（复用或打开店铺页时核对店名/ID）；从详情返回的
+                # 同一 ShopActivity 列表页即使顶部店铺名折叠、Intent 无 ID，也沿用本轮已核验上下文。
+                context_ok = bool(ctx.get('shop_context_verified'))
                 if (res is not None and parsing.is_list_ocr(res.lines)
-                        and self._shop_context_matches(info, res, shop)):
+                        and (context_ok or self._shop_context_matches(info, res, shop))):
                     return res
                 # 正常店铺首页/弹层：先走“全部宝贝”入口；失败则有限安全返回关闭弹层后重试
                 try:
                     entered = self._enter_all_items(ctx, shop, timing, initial_res=res, initial_info=info)
                     info2 = ctx.pop('_last_list_info', None) or gate.act_info()
                     if (parsing.is_list_ocr(entered.lines)
-                            and self._shop_context_matches(info2, entered, shop)):
+                            and (context_ok or self._shop_context_matches(info2, entered, shop))):
                         return entered
                     last_error = '进入后未确认为当前店铺列表页'
                 except AccessBlocked:
