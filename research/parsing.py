@@ -226,15 +226,15 @@ def is_title_candidate(text: str) -> bool:
 
 
 def is_list_ocr(lines) -> bool:
-    sort_hits = 0
+    sort_hits: set[str] = set()
     price_hits = 0
     for ln in lines or []:
         c = _sort_line_text(ln.text)
-        if ln.cy < 1100 and any(w in c for w in SORT_WORDS) and len(c) <= 12:
-            sort_hits += 1
+        if ln.cy < 1100 and len(c) <= 24:
+            sort_hits.update(w for w in SORT_WORDS if w in c)
         if ITEMS_RE.search(c):
             price_hits += 1
-    return sort_hits >= 2 and price_hits >= 1
+    return len(sort_hits) >= 2 and price_hits >= 1
 
 
 def list_end_marker(lines) -> bool:

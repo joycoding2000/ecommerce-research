@@ -219,6 +219,11 @@ class TestCoreParsingIdentity(unittest.TestCase):
         ]
         self.assertTrue(parsing.is_list_ocr(lines))
         self.assertEqual(parsing._sort_line_text('钅 肖 量'), '销量')
+        merged = [
+            OcrLine('钅 肖 量 上 新 价 格 ．', 185, 638, 300, 35),
+            OcrLine('¥ 247 补 贴 后 已 售 400 +', 34, 1715, 368, 39),
+        ]
+        self.assertTrue(parsing.is_list_ocr(merged))
 
     def test_list_ocr_rejects_campaign_notice_line_as_title(self):
         """复现：活动/统计说明长句出现在卡片上方时会抢在真实标题前被选为标题（真机 49 屏部分扫描发现 1 例）。
