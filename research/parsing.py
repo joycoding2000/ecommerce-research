@@ -176,12 +176,17 @@ def _clean_line(s: str) -> str:
     return re.sub(r'^[.．·•,，:;；\-—_~]+|[.．·•,，:;；\-—_~]+$', '', util.compact(s)).strip()
 
 
+def _sort_line_text(text: str) -> str:
+    """排序栏 OCR 归一化：Windows OCR 将“销”拆成“钅肖”，仅用于排序词判定。"""
+    return util.compact(text).replace('钅肖', '销')
+
+
 def list_geometry(lines, height: int = 2400) -> tuple[int, int]:
     sort_bottom = 0
     for ln in lines:
         if ln.cy > 1100:
             continue
-        c = util.compact(ln.text)
+        c = _sort_line_text(ln.text)
         if any(w in c for w in SORT_WORDS) and len(c) <= 12:
             sort_bottom = max(sort_bottom, ln.y2)
     top = (sort_bottom + 80) if sort_bottom else 880
@@ -224,7 +229,7 @@ def is_list_ocr(lines) -> bool:
     sort_hits = 0
     price_hits = 0
     for ln in lines or []:
-        c = util.compact(ln.text)
+        c = _sort_line_text(ln.text)
         if ln.cy < 1100 and any(w in c for w in SORT_WORDS) and len(c) <= 12:
             sort_hits += 1
         if ITEMS_RE.search(c):

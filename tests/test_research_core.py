@@ -211,6 +211,15 @@ class TestCoreParsingIdentity(unittest.TestCase):
         self.assertEqual(len(dup_cards), 2)
         self.assertNotEqual(dup_cards[0]['card_key'], dup_cards[1]['card_key'])
 
+    def test_list_ocr_tolerates_split_sales_sort_glyph(self):
+        lines = [
+            OcrLine('钅 肖 量', 185, 638, 160, 35),
+            OcrLine('上 新 价 格 ．', 323, 638, 229, 35),
+            OcrLine('¥ 169 优 惠 后 已 售 500 +', 34, 1406, 368, 39),
+        ]
+        self.assertTrue(parsing.is_list_ocr(lines))
+        self.assertEqual(parsing._sort_line_text('钅 肖 量'), '销量')
+
     def test_list_ocr_rejects_campaign_notice_line_as_title(self):
         """复现：活动/统计说明长句出现在卡片上方时会抢在真实标题前被选为标题（真机 49 屏部分扫描发现 1 例）。
         修复要求：拒绝说明文案作为标题候选；真实标题仍被正确选中；仅剩说明文案的卡记未识别、不编造标题。"""
