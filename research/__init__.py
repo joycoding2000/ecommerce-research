@@ -9,5 +9,6 @@
 
 __all__ = [
     'util', 'evidence', 'store', 'parsing', 'sku', 'runner', 'device', 'sku_real', 'cli',
+    'l2_parsing',
 ]
 SCHEMA_VERSION = 'research_v1'

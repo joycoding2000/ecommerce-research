@@ -318,6 +318,50 @@ CREATE TABLE IF NOT EXISTS product_sku_coverage(
   CHECK(sellable_total IS NULL OR scope = 'full_enumeration')
 );
 
+CREATE TABLE IF NOT EXISTS review_observations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  observed_at TEXT NOT NULL,
+  capture_anchor_at TEXT NOT NULL DEFAULT '',
+  filter_context_json TEXT NOT NULL DEFAULT '{}',
+  text_masked TEXT NOT NULL,
+  spec_masked TEXT NOT NULL DEFAULT '',
+  review_date_raw TEXT NOT NULL DEFAULT '',
+  review_date_value TEXT,
+  review_date_precision TEXT NOT NULL DEFAULT '',
+  review_date_kind TEXT NOT NULL DEFAULT '',
+  review_date_state TEXT NOT NULL DEFAULT 'unknown',
+  review_kind_raw_json TEXT NOT NULL DEFAULT '[]',
+  review_kind TEXT NOT NULL DEFAULT 'unknown',
+  review_kind_state TEXT NOT NULL DEFAULT 'unknown',
+  dedup_key TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'review_card_ui',
+  evidence_id INTEGER NOT NULL REFERENCES raw_evidence(id),
+  notes TEXT NOT NULL DEFAULT '',
+  UNIQUE(product_id, dedup_key)
+);
+
+CREATE TABLE IF NOT EXISTS product_parameters(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  campaign_id INTEGER NOT NULL REFERENCES campaigns(id),
+  run_id INTEGER NOT NULL REFERENCES runs(id),
+  shop_id INTEGER NOT NULL REFERENCES shops(id),
+  observed_at TEXT NOT NULL,
+  key_raw TEXT NOT NULL,
+  key_norm TEXT NOT NULL,
+  value_raw TEXT NOT NULL,
+  value_norm TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'product_params_panel_ui',
+  evidence_id INTEGER NOT NULL REFERENCES raw_evidence(id),
+  dedup_key TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  UNIQUE(product_id, dedup_key)
+);
+
 CREATE TABLE IF NOT EXISTS run_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id INTEGER NOT NULL REFERENCES runs(id),
@@ -353,6 +397,8 @@ CREATE INDEX IF NOT EXISTS idx_obs_product ON product_observations(product_id, i
 CREATE INDEX IF NOT EXISTS idx_sku_obs_session ON sku_observations(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_timing_run ON timing_events(run_id);
 CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id);
+CREATE INDEX IF NOT EXISTS idx_review_obs_product ON review_observations(product_id, id);
+CREATE INDEX IF NOT EXISTS idx_product_params_product ON product_parameters(product_id, id);
 
 CREATE TRIGGER IF NOT EXISTS raw_evidence_no_update
 BEFORE UPDATE ON raw_evidence BEGIN SELECT RAISE(ABORT, 'raw_evidence is append-only'); END;
@@ -366,6 +412,14 @@ CREATE TRIGGER IF NOT EXISTS sku_observations_no_update
 BEFORE UPDATE ON sku_observations BEGIN SELECT RAISE(ABORT, 'sku_observations is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS sku_observations_no_delete
 BEFORE DELETE ON sku_observations BEGIN SELECT RAISE(ABORT, 'sku_observations is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS review_observations_no_update
+BEFORE UPDATE ON review_observations BEGIN SELECT RAISE(ABORT, 'review_observations is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS review_observations_no_delete
+BEFORE DELETE ON review_observations BEGIN SELECT RAISE(ABORT, 'review_observations is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS product_parameters_no_update
+BEFORE UPDATE ON product_parameters BEGIN SELECT RAISE(ABORT, 'product_parameters is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS product_parameters_no_delete
+BEFORE DELETE ON product_parameters BEGIN SELECT RAISE(ABORT, 'product_parameters is append-only'); END;
 
 CREATE VIEW IF NOT EXISTS v_product_latest AS
 SELECT p.id AS product_id, p.shop_id, p.item_id, p.identity_status, p.brand_state,
@@ -1493,6 +1547,108 @@ class Store:
     def get_product_observations(self, product_id: int) -> list[dict]:
         return [dict(r) for r in self.db.execute(
             'SELECT * FROM product_observations WHERE product_id=? ORDER BY id', (product_id,))]
+
+    # ------------------------------------------------------------------ L2 评价/参数（离线候选）
+    def record_review_observation(self, *, product_id: int, campaign_id: int, run_id: int,
+                                  shop_id: int, observed_at: str | None,
+                                  evidence_id: int, card: dict[str, Any],
+                                  filter_context: dict[str, Any] | None = None,
+                                  source: str = 'review_card_ui',
+                                  notes: str = '') -> dict[str, Any]:
+        """追加一条脱敏评价观察；必须有证据锚点；同商品按脱敏正文去重。"""
+        from . import l2_parsing
+        text_masked = str(card.get('text_masked') or '').strip()
+        if not text_masked:
+            raise ValueError('评价脱敏正文不能为空')
+        if not self.get_evidence(int(evidence_id)):
+            raise ValueError('评价观察必须引用已存在的原始证据 evidence_id')
+        date_state = str(card.get('review_date_state') or l2_parsing.FIELD_UNKNOWN)
+        if date_state not in l2_parsing.VALID_DATE_STATES:
+            raise ValueError('非法评价日期状态')
+        date_kind = str(card.get('review_date_kind') or '')
+        date_value = card.get('review_date_value') or None
+        anchor = str(card.get('capture_anchor_at') or observed_at or '')
+        if date_value is not None:
+            if not anchor or util.parse_iso(anchor) is None:
+                raise ValueError('规范日期必须有有效采集锚点')
+            if date_kind == 'relative' and date_state != l2_parsing.FIELD_PRESENT:
+                raise ValueError('相对日期规范值必须处于 present 状态')
+        review_kind = str(card.get('review_kind') or l2_parsing.REVIEW_KIND_UNKNOWN)
+        if review_kind not in l2_parsing.VALID_REVIEW_KINDS:
+            raise ValueError('非法评价类型')
+        labels = card.get('labels_json')
+        if not isinstance(labels, list):
+            labels = []
+        dedup_key = str(card.get('dedup_key') or util.sha256_text(text_masked))
+        ts = observed_at or util.now_iso()
+        with self.db:
+            cur = self.db.execute(
+                '''INSERT OR IGNORE INTO review_observations(
+                   product_id, campaign_id, run_id, shop_id, observed_at, capture_anchor_at,
+                   filter_context_json, text_masked, spec_masked, review_date_raw,
+                   review_date_value, review_date_precision, review_date_kind, review_date_state,
+                   review_kind_raw_json, review_kind, review_kind_state, dedup_key, source,
+                   evidence_id, notes)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (product_id, campaign_id, run_id, shop_id, ts, anchor,
+                 json.dumps(filter_context or {}, ensure_ascii=False),
+                 text_masked, str(card.get('spec_masked') or ''),
+                 str(card.get('review_date_raw') or ''), date_value,
+                 str(card.get('review_date_precision') or ''), date_kind, date_state,
+                 json.dumps(labels, ensure_ascii=False), review_kind,
+                 str(card.get('review_kind_state') or l2_parsing.FIELD_UNKNOWN),
+                 dedup_key, source, int(evidence_id), notes[:500]))
+            inserted = cur.rowcount == 1
+            row = self.db.execute(
+                'SELECT id FROM review_observations WHERE product_id=? AND dedup_key=?',
+                (product_id, dedup_key)).fetchone()
+        return {'inserted': inserted, 'id': int(row[0]) if row else None}
+
+    def get_review_observations(self, product_id: int) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            'SELECT * FROM review_observations WHERE product_id=? ORDER BY id', (product_id,))]
+
+    def record_product_parameters(self, *, product_id: int, campaign_id: int, run_id: int,
+                                  shop_id: int, observed_at: str | None,
+                                  evidence_id: int, parsed: dict[str, Any],
+                                  source: str = 'product_params_panel_ui',
+                                  notes: str = '') -> dict[str, Any]:
+        """追加显式页面参数；仅接受白名单键与原文值，必须有证据锚点，不接收标题推断值。"""
+        from . import l2_parsing
+        if not self.get_evidence(int(evidence_id)):
+            raise ValueError('商品参数必须引用已存在的原始证据 evidence_id')
+        items = parsed.get('items') if isinstance(parsed, dict) else None
+        if not isinstance(items, list):
+            raise ValueError('参数结构必须包含 items 列表')
+        ts = observed_at or util.now_iso()
+        inserted = 0
+        ids: list[int] = []
+        with self.db:
+            for it in items:
+                key_raw = str(it.get('key_raw') or '').strip()
+                val_raw = str(it.get('value_raw') or '').strip()
+                if not key_raw or not val_raw:
+                    raise ValueError('参数键与原文值不能为空')
+                key_norm = str(it.get('key_norm') or l2_parsing.normalize_param_key(key_raw))
+                if key_norm not in l2_parsing.PARAM_KEY_CODES:
+                    raise ValueError('非页面明确商品参数键，拒绝入库')
+                val_norm = str(it.get('value_norm') or val_raw)
+                dedup = util.sha256_text(f'{int(evidence_id)}|{key_norm}|{val_raw}')
+                cur = self.db.execute(
+                    '''INSERT OR IGNORE INTO product_parameters(
+                       product_id, campaign_id, run_id, shop_id, observed_at, key_raw, key_norm,
+                       value_raw, value_norm, source, evidence_id, dedup_key, notes)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    (product_id, campaign_id, run_id, shop_id, ts, key_raw, key_norm,
+                     val_raw, val_norm, source, int(evidence_id), dedup, notes[:500]))
+                if cur.rowcount == 1:
+                    inserted += 1
+                    ids.append(int(cur.lastrowid))
+        return {'inserted': inserted, 'skipped': len(items) - inserted, 'ids': ids}
+
+    def get_product_parameters(self, product_id: int) -> list[dict]:
+        return [dict(r) for r in self.db.execute(
+            'SELECT * FROM product_parameters WHERE product_id=? ORDER BY id', (product_id,))]
 
     def update_product_l2_status(self, product_id: int, status: str, note: str = '') -> None:
         with self.db:
