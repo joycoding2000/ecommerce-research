@@ -45,6 +45,8 @@ ACTIVE_SESSION_PROOF_RE = re.compile(r'当前登录|已登录|当前账号|退�
 PAGE_NORMAL_LIST = 'normal_list'
 PAGE_NORMAL_SHOP = 'normal_shop'
 PAGE_NORMAL_DETAIL = 'normal_detail'
+PAGE_NORMAL_NAV = 'normal_nav'
+NAV_ACTIVITIES = ('Welcome', 'TBMainActivity', 'WeexV2Activity')
 PAGE_ORDINARY_ACCOUNT_SELECTOR = 'ordinary_account_selector'
 PAGE_RELOGIN_AUTH = 'relogin_auth'
 PAGE_SECURITY_VERIFY = 'security_verify'
@@ -73,7 +75,8 @@ def is_blocked_activity(short: str) -> bool:
 
 
 def classify_page(activity_short: str, *, package: str = '',
-                  texts: Iterable[str] = (), is_list: bool = False) -> dict[str, Any]:
+                  texts: Iterable[str] = (), is_list: bool = False,
+                  allow_nav_activities: bool = False) -> dict[str, Any]:
     """确定性页面分类（默认 fail-closed）。
 
     分类：
@@ -82,6 +85,9 @@ def classify_page(activity_short: str, *, package: str = '',
     - ordinary_account_selector：仅在明确非登录非验证 Activity 且同时出现已认证会话证明与
       普通切换提示、且零登录/验证关键词时认定；仍要求本机显式 Owner 配置与唯一匹配，否则阻断
     - normal_list / normal_shop / normal_detail：正常淘宝店铺/详情页
+    - normal_nav：仅在显式 allow_nav_activities=True（进店导航阶段）时放行 Welcome /
+      TBMainActivity / WeexV2Activity 等常规淘宝导航页容器；登录/验证 Activity 与
+      登录/验证文案始终先于本分支拦截，非淘宝包名也始终阻断
     - unknown_page：空/非淘宝/未识别/含混页面 -> fail-closed
     """
     short = str(activity_short or '').strip()
@@ -124,6 +130,9 @@ def classify_page(activity_short: str, *, package: str = '',
     if short == ACTIVITY_SHOP:
         return {'category': PAGE_NORMAL_LIST if is_list else PAGE_NORMAL_SHOP,
                 'reason': 'shop_list' if is_list else 'shop_activity',
+                'stop_required': False, 'allow_ordinary_account_select': False}
+    if allow_nav_activities and short in NAV_ACTIVITIES:
+        return {'category': PAGE_NORMAL_NAV, 'reason': f'nav_activity:{short}',
                 'stop_required': False, 'allow_ordinary_account_select': False}
     return {'category': PAGE_UNKNOWN, 'reason': f'unknown_activity:{short or "empty"}',
             'stop_required': True, 'allow_ordinary_account_select': False}
@@ -190,11 +199,13 @@ class SafetyGate:
 
     def check_activity_info(self, info: Any, *, texts: Iterable[str] = (),
                             is_list: bool = False,
-                            allow_selector_activity: bool = True) -> dict[str, Any]:
+                            allow_selector_activity: bool = True,
+                            allow_nav_activities: bool = False) -> dict[str, Any]:
         """对页面元信息（及可选文本）执行确定性 classify_page 判定；阻断项立即锁死。"""
         short, pkg = self._record_info(info)
         text_list = [str(t or '').strip() for t in (texts or ()) if str(t or '').strip()]
-        cls = classify_page(short, package=pkg, texts=text_list, is_list=is_list)
+        cls = classify_page(short, package=pkg, texts=text_list, is_list=is_list,
+                            allow_nav_activities=allow_nav_activities)
         cat = cls['category']
         if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
             reason = f"{cat}:{cls['reason']}"
@@ -305,11 +316,20 @@ class SafetyGate:
                 self.mark_blocked(str(exc))
             raise
 
-    def preflight_check(self):
+    def preflight_check(self, *, allow_nav_activities: bool = False):
         self._preflight_ocr = None
-        info = self._invoke('preflight_check')
+        if allow_nav_activities:
+            try:
+                info = self._invoke('preflight_check', allow_nav_activities=True)
+            except TypeError as exc:
+                if 'unexpected keyword' not in str(exc):
+                    raise
+                info = self._invoke('preflight_check')
+        else:
+            info = self._invoke('preflight_check')
         self._preflight_ocr = getattr(self.device, '_last_preflight_ocr', None)
-        self.check_activity_info(info, allow_selector_activity=True)
+        self.check_activity_info(info, allow_selector_activity=True,
+                                 allow_nav_activities=allow_nav_activities)
         return info
 
     def consume_preflight_ocr(self):
@@ -318,9 +338,10 @@ class SafetyGate:
         self._preflight_ocr = None
         return res
 
-    def act_info(self):
+    def act_info(self, *, allow_nav_activities: bool = False):
         info = self._invoke('act_info')
-        self.check_activity_info(info, allow_selector_activity=True)
+        self.check_activity_info(info, allow_selector_activity=True,
+                                 allow_nav_activities=allow_nav_activities)
         return info
 
     def current_activity_short(self) -> str:
@@ -419,11 +440,12 @@ class AdbDevice:
     def current_activity_short(self) -> str:
         return self.act_info().get('short', '')
 
-    def assert_not_blocked_activity(self, info: dict | None = None) -> dict:
+    def assert_not_blocked_activity(self, info: dict | None = None, *,
+                                    allow_nav_activities: bool = False) -> dict:
         info = info or self.act_info()
         short = (info or {}).get('short', '') if isinstance(info, dict) else ''
         pkg = (info or {}).get('package', '') if isinstance(info, dict) else ''
-        cls = classify_page(short, package=pkg)
+        cls = classify_page(short, package=pkg, allow_nav_activities=allow_nav_activities)
         cat = cls['category']
         if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
             raise AccessBlocked(f"{cat}:{cls['reason']}")
@@ -728,9 +750,9 @@ class AdbDevice:
         extras['ui_word_count'] = len(ui_words)
         return extras
 
-    def preflight_check(self) -> dict:
+    def preflight_check(self, *, allow_nav_activities: bool = False) -> dict:
         self._last_preflight_ocr = None
-        info = self.assert_not_blocked_activity()
+        info = self.assert_not_blocked_activity(allow_nav_activities=allow_nav_activities)
         try:
             self._last_preflight_ocr = self.capture_ocr()
         except AccessBlocked:

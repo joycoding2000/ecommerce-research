@@ -99,7 +99,9 @@ def cmd_run(args) -> int:
                               allow_cart_fallback=bool(args.allow_cart_fallback),
                               legacy_list_capture=bool(getattr(args, 'legacy_capture', False)),
                               stop_file=stop_path, target_account_label=target_account,
-                              item_interval_seconds=float(getattr(args, 'item_interval_seconds', 0.0) or 0.0))
+                              item_interval_seconds=float(getattr(args, 'item_interval_seconds', 0.0) or 0.0),
+                              entry=str(getattr(args, 'entry', 'auto') or 'auto'),
+                              sort=str(getattr(args, 'sort', 'default') or 'default'))
         prev_int = signal.getsignal(signal.SIGINT)
         prev_term = signal.getsignal(signal.SIGTERM) if hasattr(signal, 'SIGTERM') else None
 
@@ -405,6 +407,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help='--list-only 的屏幕数切片上限（默认 200；达上限保留断点可原地续扫）')
     s.add_argument('--legacy-capture', action='store_true',
                    help='--list-only 对照基线：使用旧式全屏 screencap -p OCR 路径（默认使用原始帧 gzip+裁剪快速路径）')
+    s.add_argument('--entry', choices=['auto', 'followed'], default='auto',
+                   help='进店入口：auto=默认原入口；followed=强制从我的淘宝→关注店铺→店铺列表拟人进店（禁用 start_url，不回退）')
+    s.add_argument('--sort', choices=['default', 'sales'], default='default',
+                   help='列表排序：default=页面默认；sales=进入宝贝列表后拟人点击“销量”排序')
     s.add_argument('--no-resume', action='store_true')
     s.add_argument('--direct-item', action='append', default=None,
                    help='定向商品 ID（可重复）：直连商品详情，不依赖动态列表切片；仍做商品ID/店铺归属/标题/品牌身份校验')

@@ -181,6 +181,66 @@ def _sort_line_text(text: str) -> str:
     return util.compact(text).replace('钅肖', '销')
 
 
+def locate_sort_word(lines, word: str = '销量') -> dict[str, Any] | None:
+    """在列表页顶部排序栏定位目标排序词（默认“销量”）的点击中心。
+
+    兼容 Windows OCR 将“销”拆成“钅肖”（如“钅 肖 量 上 新”）；优先用逐字 words 框
+    精确合并“钅+肖”为目标字，只有缺失 words 时才按行框比例估算。返回中心坐标/框/原行文本。
+    """
+    target = _sort_line_text(word)
+    if not target:
+        return None
+    for ln in lines or []:
+        cy = getattr(ln, 'cy', 0)
+        if cy > 1100:
+            continue
+        line_text = _sort_line_text(getattr(ln, 'text', ''))
+        if target not in line_text:
+            continue
+        pos = line_text.index(target)
+        words = list(getattr(ln, 'words', None) or [])
+        folded: list[tuple[str, int, int, int, int]] = []
+        for w in words:
+            t = util.compact(w.get('t', ''))
+            if not t:
+                continue
+            x = int(w.get('x', 0)); y = int(w.get('y', 0))
+            ww = int(w.get('w', 0)); h = int(w.get('h', 0))
+            for ch in t:
+                folded.append((ch, x, y, x + ww, y + h))
+        # 折叠“钅肖”为“销”并合并两字框
+        merged: list[tuple[str, int, int, int, int]] = []
+        i = 0
+        while i < len(folded):
+            ch = folded[i][0]
+            if ch == '钅' and i + 1 < len(folded) and folded[i + 1][0] == '肖':
+                a, b = folded[i], folded[i + 1]
+                merged.append(('销', min(a[1], b[1]), min(a[2], b[2]),
+                               max(a[3], b[3]), max(a[4], b[4])))
+                i += 2
+            else:
+                merged.append(folded[i])
+                i += 1
+        norm_chars = ''.join(m[0] for m in merged)
+        if target in norm_chars:
+            p = norm_chars.index(target)
+            seg = merged[p:p + len(target)]
+            x1 = min(s[1] for s in seg); y1 = min(s[2] for s in seg)
+            x2 = max(s[3] for s in seg); y2 = max(s[4] for s in seg)
+            return {'word': word, 'x': (x1 + x2) // 2, 'y': (y1 + y2) // 2,
+                    'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'line_text': line_text}
+        # fallback：无逐字框或词序缺失时按行框与归一化字符位置比例估算
+        ln_x = int(getattr(ln, 'x', 0)); ln_y = int(getattr(ln, 'y', 0))
+        ln_w = int(getattr(ln, 'w', 0)); ln_h = int(getattr(ln, 'h', 0))
+        n = max(1, len(line_text))
+        x1 = ln_x + int(round(ln_w * pos / n))
+        x2 = ln_x + int(round(ln_w * (pos + len(target)) / n))
+        y1 = ln_y; y2 = ln_y + ln_h
+        return {'word': word, 'x': (x1 + x2) // 2, 'y': (y1 + y2) // 2,
+                'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'line_text': line_text}
+    return None
+
+
 def list_geometry(lines, height: int = 2400) -> tuple[int, int]:
     sort_bottom = 0
     for ln in lines:

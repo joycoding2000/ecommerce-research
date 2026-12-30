@@ -142,11 +142,18 @@ class Runner:
                  stop_file: str | Path | None = None,
                  notice_file: str | Path | None = None,
                  target_account_label: str | None = None,
-                 item_interval_seconds: float = 0.0):
+                 item_interval_seconds: float = 0.0,
+                 entry: str = 'auto', sort: str = 'default'):
         self.store = store
         self.evidence = evidence
         self.gate = (device if isinstance(device, SafetyGate)
                      else SafetyGate(device, target_account_label=target_account_label))
+        if entry not in ('auto', 'followed'):
+            raise ValueError('entry 仅支持 auto/followed')
+        if sort not in ('default', 'sales'):
+            raise ValueError('sort 仅支持 default/sales')
+        self.entry = entry
+        self.sort = sort
         self.clock = clock
         self.now_fn = now_fn
         self.sleep = sleep_fn
@@ -203,7 +210,8 @@ class Runner:
         timing.counter('item_interval_waits')
 
     def _check_page(self, ctx: dict, info: dict | None, *, texts: list[str] | tuple[str, ...] = (),
-                    is_list: bool = False) -> tuple[dict, bool]:
+                    is_list: bool = False,
+                    allow_nav_activities: bool = False) -> tuple[dict, bool]:
         """实时页面检查点：统一走 classify_page() 与普通账号选择门禁。返回 (当前 info, 是否已处理普通账号选择)。"""
         info_dict = dict(info) if isinstance(info, dict) else {'package': '', 'short': ''}
         short = str(info_dict.get('short') or '').strip()
@@ -212,7 +220,8 @@ class Runner:
         last_ctx['activity_short'] = short
         last_ctx['package'] = pkg
         text_list = [str(t or '').strip() for t in (texts or ()) if str(t or '').strip()]
-        cls = classify_page(short, package=pkg, texts=text_list, is_list=is_list)
+        cls = classify_page(short, package=pkg, texts=text_list, is_list=is_list,
+                            allow_nav_activities=allow_nav_activities)
         cat = cls['category']
         if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
             reason = f"{cat}:{cls['reason']}"
@@ -245,7 +254,8 @@ class Runner:
         return info_dict, False
 
     def _check_ocr_page(self, ctx: dict, res, *, info: dict | None = None,
-                        is_list: bool = False) -> tuple[dict | None, bool]:
+                        is_list: bool = False,
+                        allow_nav_activities: bool = False) -> tuple[dict | None, bool]:
         """OCR 实时页面检查点：阻断文案零额外设备调用直接拦停；强正面普通账号选择器触发门禁。"""
         texts = _ocr_texts(res)
         last_ctx = ctx.get('last_context') or {}
@@ -255,7 +265,8 @@ class Runner:
         else:
             short = str(last_ctx.get('activity_short') or 'ShopActivity').strip()
             pkg = str(last_ctx.get('package') or TAOBAO_PACKAGE).strip()
-        cls = classify_page(short, package=pkg, texts=texts, is_list=is_list)
+        cls = classify_page(short, package=pkg, texts=texts, is_list=is_list,
+                            allow_nav_activities=allow_nav_activities)
         cat = cls['category']
         if cat in (PAGE_SECURITY_VERIFY, PAGE_RELOGIN_AUTH):
             reason = f"{cat}:{cls['reason']}"
@@ -263,9 +274,11 @@ class Runner:
             raise AccessBlocked(reason)
         if cat == PAGE_ORDINARY_ACCOUNT_SELECTOR:
             cur_info = info if isinstance(info, dict) else self.gate.act_info()
-            return self._check_page(ctx, cur_info, texts=texts, is_list=is_list)
+            return self._check_page(ctx, cur_info, texts=texts, is_list=is_list,
+                                    allow_nav_activities=allow_nav_activities)
         if isinstance(info, dict) and cat == PAGE_UNKNOWN:
-            return self._check_page(ctx, info, texts=texts, is_list=is_list)
+            return self._check_page(ctx, info, texts=texts, is_list=is_list,
+                                    allow_nav_activities=allow_nav_activities)
         m = BLOCK_RE.search(_ocr_joined(res))
         if m:
             reason = m.group(0)
@@ -349,7 +362,8 @@ class Runner:
         summary: dict[str, Any] = {
             'run_id': run_id, 'campaign_id': campaign_id, 'shop': shop['name'],
             'mode': mode, 'status': 'running', 'stop_code': '', 'stop_detail': '',
-            'marked_stale_runs': marked,
+            'marked_stale_runs': marked, 'entry_mode': self.entry,
+            'sort_mode': 'default',
         }
         try:
             # 离线恢复（无设备动作）：若上次中断留下“观察/实体已确证但卡片未关联”，
@@ -363,9 +377,11 @@ class Runner:
                     outcome='recovered', reason_code='persisted_evidence_unique',
                     detail=f"product_id={item.get('product_id')} evidence_id={item.get('evidence_id')}",
                     now=self.now_fn())
-            preflight_info = self.gate.preflight_check()
+            preflight_info = self.gate.preflight_check(
+                allow_nav_activities=(self.entry == 'followed'))
             preflight_ocr = self.gate.consume_preflight_ocr()
-            preflight_info, handled_pre_sel = self._check_page(ctx, preflight_info)
+            preflight_info, handled_pre_sel = self._check_page(
+                ctx, preflight_info, allow_nav_activities=(self.entry == 'followed'))
             if handled_pre_sel:
                 preflight_ocr = None
             ctx['preflight_info'] = preflight_info
@@ -386,6 +402,8 @@ class Runner:
             summary.update(result)
             summary['status'] = status
             summary['run_status'] = status
+            summary['entry_mode'] = self.entry
+            summary['sort_mode'] = ctx.get('sort_mode', 'default')
             summary['scan_id'] = ctx.get('scan_id')
             summary['items'] = ctx.get('items_processed', [])
             summary['product_timings'] = ctx.get('product_timings', [])
@@ -754,7 +772,7 @@ class Runner:
             reused = (self._try_reuse_current_shop(
                 ctx, shop, timing, campaign_id, run_id,
                 preflight_info=preflight_info, preflight_ocr=preflight_ocr)
-                if scan is None else None)
+                if (scan is None and self.entry != 'followed') else None)
             if reused is not None:
                 shop, reused_res, reused_info, is_list_ready = reused
                 ctx['shop'] = shop
@@ -769,19 +787,32 @@ class Runner:
                                                 initial_info=reused_info)
                     last_screen_info = ctx.pop('_last_list_info', None)
             else:
-                # 正常导航打开店铺并核对身份与店铺页 ID/卖家 ID
-                with timing.phase('navigation', 'open shop url'):
-                    gate.start_url(shop['url'])
-                self.sleep(0.05)
-                shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
-                ctx['shop'] = shop
-                if check_limits_wall_only(self.clock(), deadline):
-                    return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
-                            'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
-                res = self._enter_all_items(ctx, shop, timing,
-                                            initial_res=ctx.pop('_last_shop_ocr', None),
-                                            initial_info=ctx.pop('_last_shop_info', None))
-                last_screen_info = ctx.pop('_last_list_info', None)
+                # 正常导航打开店铺并核对身份与店铺页 ID/卖家 ID；followed 强制从关注店铺进店，绝不回退 start_url
+                if self.entry == 'followed':
+                    shop = self._open_shop_via_followed(ctx, shop, timing)
+                    ctx['shop'] = shop
+                    if check_limits_wall_only(self.clock(), deadline):
+                        return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                                'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+                    res = self._enter_all_items(ctx, shop, timing,
+                                                initial_res=ctx.pop('_last_shop_ocr', None),
+                                                initial_info=ctx.pop('_last_shop_info', None))
+                    last_screen_info = ctx.pop('_last_list_info', None)
+                else:
+                    with timing.phase('navigation', 'open shop url'):
+                        gate.start_url(shop['url'])
+                    self.sleep(0.05)
+                    shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
+                    ctx['shop'] = shop
+                    if check_limits_wall_only(self.clock(), deadline):
+                        return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                                'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+                    res = self._enter_all_items(ctx, shop, timing,
+                                                initial_res=ctx.pop('_last_shop_ocr', None),
+                                                initial_info=ctx.pop('_last_shop_info', None))
+                    last_screen_info = ctx.pop('_last_list_info', None)
+                if self.sort == 'sales':
+                    res = self._apply_sales_sort(ctx, shop, timing, res)
             old_scan_id = int(scan['id']) if scan else None
             if scan:
                 store.finish_list_scan(
@@ -1209,6 +1240,248 @@ class Runner:
         updated = self.store.get_shop(shop['slot'])
         return updated or shop
 
+    def _apply_sales_sort(self, ctx: dict, shop: dict, timing, res) -> Any:
+        """列表页点“销量”排序：兼容 OCR 拆字“钅肖量”，拟人点击后等待并重 OCR 确认仍在列表页。"""
+        gate = self.gate
+        target = parsing.locate_sort_word(getattr(res, 'lines', None) or [], '销量')
+        if target is None:
+            # 当前抓取可能尚未包含排序栏：重新抓一屏列表页 OCR 再定位
+            with timing.phase('ocr_list', 'sort locate OCR'):
+                fresh = self._list_capture(timing)
+            _, handled_sel = self._check_ocr_page(ctx, fresh, is_list=True)
+            if handled_sel:
+                with timing.phase('ocr_list', 'sort locate OCR'):
+                    fresh = self._list_capture(timing)
+                self._check_ocr_page(ctx, fresh, is_list=True)
+            info = self._list_check_info(ctx, texts=_ocr_texts(fresh))
+            if info.get('short') != 'ShopActivity' or not parsing.is_list_ocr(fresh.lines):
+                raise RuntimeError('切换销量排序前未确认仍在店铺列表页')
+            res = fresh
+            target = parsing.locate_sort_word(getattr(res, 'lines', None) or [], '销量')
+        if target is None:
+            raise RuntimeError('未在列表页排序栏定位到“销量”')
+        human.pause(0.8, 1.8)
+        with timing.phase('navigation', 'tap sort sales'):
+            gate.tap(int(target['x']), int(target['y']))
+        timing.counter('sort_sales_tap')
+        human.pause(1.2, 2.2)
+        with timing.phase('ocr_list', 'sort sales confirm OCR'):
+            fresh = self._list_capture(timing)
+        _, handled_sel = self._check_ocr_page(ctx, fresh, is_list=True)
+        if handled_sel:
+            with timing.phase('ocr_list', 'sort sales confirm OCR'):
+                fresh = self._list_capture(timing)
+            self._check_ocr_page(ctx, fresh, is_list=True)
+        info = self._list_check_info(ctx, texts=_ocr_texts(fresh))
+        if info.get('short') != 'ShopActivity' or not parsing.is_list_ocr(fresh.lines):
+            raise RuntimeError('切换销量排序后未确认仍在店铺列表页')
+        ctx['sort_mode'] = 'sales'
+        payload = {
+            'sort_mode': 'sales', 'sort_word': '销量',
+            'tap_xy': [int(target['x']), int(target['y'])],
+            'matched_line_text': str(target.get('line_text') or ''),
+            'shop_name': str(shop.get('name') or ''),
+            'reconfirmed_activity': str(info.get('short') or ''),
+            'reconfirmed_list_ocr': True,
+            'note': '在店铺宝贝列表页拟人点击“销量”排序（兼容 OCR 钅肖量拆字），等待后重 OCR 确认仍在列表页',
+        }
+        with timing.phase('db_commit', 'sort sales evidence'):
+            ev_id = self.evidence.record_json(
+                'sort_mode', payload, source='list_sort_ocr',
+                campaign_id=ctx['campaign_id'], run_id=ctx['run_id'],
+                shop_id=shop['id'], note='销量排序切换确认证据')
+        ctx['sort_evidence_id'] = ev_id
+        timing.counter('sort_sales')
+        try:
+            self.store.record_run_event(
+                ctx['run_id'], 'sort_switch', unit_key=f"shop:{shop.get('slot')}",
+                outcome='sales', reason_code='ocr_locate_tap_reconfirm',
+                detail=f"tap={target['x']},{target['y']} line={str(target.get('line_text') or '')[:60]}",
+                now=self.now_fn())
+        except Exception:
+            pass
+        return fresh
+
+    def _open_shop_via_followed(self, ctx: dict, shop: dict, timing) -> dict:
+        """全拟人化「我的淘宝 → 关注店铺 → 关注店铺列表 → 点击目标店铺」进店（零 start_url）。"""
+        gate = self.gate
+        target_norm = util.norm_label(shop.get('name', ''))
+        if not target_norm:
+            raise ShopIdentityError('店铺名为空，无法从关注店铺列表进店')
+
+        def act() -> dict:
+            return gate.act_info(allow_nav_activities=True)
+
+        def capture(info: dict):
+            with timing.phase('ocr_list', 'followed nav OCR'):
+                res = gate.capture_ocr()
+            self._check_ocr_page(ctx, res, info=info, allow_nav_activities=True)
+            return res
+
+        def is_main(res) -> bool:
+            for ln in (getattr(res, 'lines', None) or []):
+                if '我的淘宝' in util.compact(getattr(ln, 'text', '')) and getattr(ln, 'cy', 0) >= 1900:
+                    return True
+            return False
+
+        def is_followed(res, info: dict) -> bool:
+            if str(info.get('short') or '') == 'WeexV2Activity':
+                return True
+            joined = ''.join(util.compact(getattr(ln, 'text', '')) for ln in
+                             (getattr(res, 'lines', None) or []))
+            return ('进店' in joined and ('关注' in joined or '推荐' in joined)) or (
+                '推荐' in joined and '常逛' in joined and '买过' in joined)
+
+        def find_target_line(res):
+            for ln in (getattr(res, 'lines', None) or []):
+                c = util.compact(getattr(ln, 'text', ''))
+                if c and target_norm in util.norm_label(c):
+                    return ln
+            return None
+
+        info = act()
+        res = capture(info)
+        in_followed = is_followed(res, info)
+        on_main = is_main(res) if not in_followed else False
+        if not in_followed and not on_main:
+            for _ in range(6):
+                self._check_stop_requested()
+                with timing.phase('navigation', 'followed back to main'):
+                    gate.back()
+                timing.counter('back')
+                human.pause(0.7, 1.4)
+                info = act()
+                res = capture(info)
+                if is_main(res):
+                    on_main = True
+                    break
+        if not in_followed:
+            if not on_main:
+                raise ShopIdentityError('无法经拟人返回回到淘宝主导航页（未看到底部我的淘宝）')
+            my_line = next((ln for ln in (getattr(res, 'lines', None) or [])
+                            if '我的淘宝' in util.compact(getattr(ln, 'text', ''))
+                            and getattr(ln, 'cy', 0) >= 1900), None)
+            if my_line is None:
+                raise ShopIdentityError('主导航页未定位到底部“我的淘宝”入口')
+            human.pause(0.8, 1.6)
+            with timing.phase('navigation', 'tap my taobao'):
+                gate.tap(int(my_line.cx), int(my_line.cy))
+            timing.counter('followed_my_taobao_tap')
+            human.pause(1.2, 2.2)
+            info = act()
+            res = capture(info)
+            follow_line = None
+            for _ in range(3):
+                for ln in (getattr(res, 'lines', None) or []):
+                    c = util.compact(getattr(ln, 'text', ''))
+                    if '关注店铺' in c and getattr(ln, 'cy', 0) >= 450:
+                        if follow_line is None or (600 <= getattr(ln, 'cy', 0) <= 1200
+                                                   and not (600 <= getattr(follow_line, 'cy', 0) <= 1200)):
+                            follow_line = ln
+                if follow_line is not None:
+                    break
+                human.pause(0.6, 1.1)
+                info = act()
+                res = capture(info)
+            if follow_line is None:
+                raise ShopIdentityError('我的淘宝页未找到“关注店铺”入口')
+            human.pause(0.8, 1.6)
+            with timing.phase('navigation', 'tap followed shops'):
+                gate.tap(int(follow_line.cx), int(follow_line.cy))
+            timing.counter('followed_entry_tap')
+            human.pause(1.2, 2.2)
+            info = act()
+            res = capture(info)
+            for _ in range(3):
+                if is_followed(res, info):
+                    in_followed = True
+                    break
+                human.pause(0.6, 1.1)
+                info = act()
+                res = capture(info)
+            if not in_followed:
+                raise ShopIdentityError('点击“关注店铺”后未进入关注店铺列表')
+
+        target_line = find_target_line(res)
+        for _ in range(3):
+            if target_line is not None:
+                break
+            self._check_stop_requested()
+            human.pause(0.8, 1.5)
+            with timing.phase('navigation', 'followed list scroll'):
+                gate.drag_scroll(540, 1900, 900)
+            timing.counter('followed_list_scroll')
+            info = act()
+            res = capture(info)
+            target_line = find_target_line(res)
+        if target_line is None:
+            raise ShopIdentityError(f"关注店铺列表未见目标店铺：{shop.get('name')}")
+
+        verified_info = None
+        used_line = target_line
+        for _attempt in range(2):
+            self._check_stop_requested()
+            used_line = target_line
+            human.pause(1.0, 2.2)
+            with timing.phase('navigation', 'tap followed shop'):
+                gate.tap(int(used_line.cx), int(used_line.cy))
+            timing.counter('followed_shop_tap')
+            human.pause(1.5, 2.8)
+            info = act()
+            for _ in range(8):
+                if info.get('short') == 'ShopActivity':
+                    break
+                self.sleep(0.35)
+                info = act()
+            if info.get('short') != 'ShopActivity':
+                raise ShopIdentityError(
+                    f"点击关注店铺后未进入店铺页：{info.get('short') or '未知'}")
+            res = capture(info)
+            matched = False
+            for _ in range(4):
+                if target_norm in util.norm_label(_ocr_joined(res)):
+                    matched = True
+                    break
+                human.pause(0.6, 1.1)
+                info = act()
+                if info.get('short') != 'ShopActivity':
+                    break
+                res = capture(info)
+            if matched:
+                verified_info = info
+                break
+            # 可能被限时红包/活动弹层遮挡：拟人返回关注店铺列表后重试一次（不点击任何弹层按钮）
+            with timing.phase('navigation', 'followed entry retry back'):
+                gate.back()
+            timing.counter('back')
+            human.pause(0.9, 1.8)
+            info = act()
+            res = capture(info)
+            if not is_followed(res, info):
+                raise ShopIdentityError('店铺页店名未确认且未返回关注店铺列表，停止进入')
+            target_line = find_target_line(res)
+            if target_line is None:
+                raise ShopIdentityError(f"关注店铺列表重试时未见目标店铺：{shop.get('name')}")
+        if verified_info is None:
+            raise ShopIdentityError(f"店铺页未确认目标店铺名一致：{shop.get('name')}")
+        payload = {
+            'entry': 'followed_shops_list', 'requested_shop': str(shop.get('name') or ''),
+            'matched_followed_line': str(util.compact(getattr(used_line, 'text', ''))),
+            'tap_xy': [int(used_line.cx), int(used_line.cy)],
+            'landing_activity': str(verified_info.get('short') or ''),
+            'shop_name_confirmed_in_shop_page': True,
+            'start_url_used': False,
+            'note': '从我的淘宝→关注店铺→关注店铺列表拟人点击目标店铺进入 ShopActivity 并确认店名一致；全程零 start_url',
+        }
+        with timing.phase('db_commit', 'followed entry evidence'):
+            ev_id = self.evidence.record_json(
+                'followed_shop_entry', payload, source='followed_shops_list_ocr',
+                campaign_id=ctx['campaign_id'], run_id=ctx['run_id'], shop_id=shop['id'],
+                note='关注店铺列表拟人进店证据（零外部 start_url）')
+        ctx['followed_entry_evidence_id'] = ev_id
+        timing.counter('followed_shop_entry')
+        return self._verify_shop(ctx, shop, timing, ctx['campaign_id'], ctx['run_id'])
+
     def _enter_all_items(self, ctx: dict, shop: dict, timing, *,
                          initial_res: Any = None, initial_info: dict | None = None) -> Any:
         gate = self.gate
@@ -1413,7 +1686,7 @@ class Runner:
             reused = (self._try_reuse_current_shop(
                 ctx, shop, timing, campaign_id, run_id,
                 preflight_info=preflight_info, preflight_ocr=preflight_ocr)
-                if scan is None else None)
+                if (scan is None and self.entry != 'followed') else None)
             if reused is not None:
                 shop, reused_res, reused_info, is_list_ready = reused
                 ctx['shop'] = shop
@@ -1423,17 +1696,29 @@ class Runner:
                 res = reused_res if is_list_ready else self._enter_all_items(
                     ctx, shop, timing, initial_res=reused_res, initial_info=reused_info)
             else:
-                with timing.phase('navigation', 'open shop url'):
-                    gate.start_url(shop['url'])
-                self.sleep(0.05)
-                shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
-                ctx['shop'] = shop
-                if check_limits_wall_only(self.clock(), deadline):
-                    return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
-                            'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
-                res = self._enter_all_items(ctx, shop, timing,
-                                            initial_res=ctx.pop('_last_shop_ocr', None),
-                                            initial_info=ctx.pop('_last_shop_info', None))
+                if self.entry == 'followed':
+                    shop = self._open_shop_via_followed(ctx, shop, timing)
+                    ctx['shop'] = shop
+                    if check_limits_wall_only(self.clock(), deadline):
+                        return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                                'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+                    res = self._enter_all_items(ctx, shop, timing,
+                                                initial_res=ctx.pop('_last_shop_ocr', None),
+                                                initial_info=ctx.pop('_last_shop_info', None))
+                else:
+                    with timing.phase('navigation', 'open shop url'):
+                        gate.start_url(shop['url'])
+                    self.sleep(0.05)
+                    shop = self._verify_shop(ctx, shop, timing, campaign_id, run_id)
+                    ctx['shop'] = shop
+                    if check_limits_wall_only(self.clock(), deadline):
+                        return {'status': 'completed_slice', 'stop_code': 'time_limit_before_list',
+                                'stop_detail': '切片时限到达，未开始列表扫描', 'scan_id': ctx.get('scan_id')}
+                    res = self._enter_all_items(ctx, shop, timing,
+                                                initial_res=ctx.pop('_last_shop_ocr', None),
+                                                initial_info=ctx.pop('_last_shop_info', None))
+                if self.sort == 'sales':
+                    res = self._apply_sales_sort(ctx, shop, timing, res)
             old_scan_id = int(scan['id']) if scan else None
             if scan:
                 store.finish_list_scan(
