@@ -454,6 +454,7 @@ class Runner:
             summary.update({
                 'status': 'paused_owner', 'run_status': 'paused_owner', 'stop_code': 'owner_stop',
                 'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
+                'entry_mode': self.entry, 'sort_mode': ctx.get('sort_mode', 'default'),
                 'scan_id': scan_id, 'scan_status': 'paused_owner' if scan_id else '',
                 'items': ctx.get('items_processed', []),
                 'product_timings': ctx.get('product_timings', []),
@@ -527,6 +528,7 @@ class Runner:
                 'stop_code': 'access_blocked',
                 'page_category': page_cat,
                 'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
+                'entry_mode': self.entry, 'sort_mode': ctx.get('sort_mode', 'default'),
                 'scan_id': scan_id,
                 'scan_status': actual_scan_status,
                 'needs_human_action': True,
@@ -558,6 +560,7 @@ class Runner:
             summary.update({'status': 'paused_owner', 'run_status': 'paused_owner',
                             'stop_code': 'shop_identity',
                             'stop_detail': str(exc)[:500], 'wall_ms': wall_ms,
+                            'entry_mode': self.entry, 'sort_mode': ctx.get('sort_mode', 'default'),
                             'counters': self.store.get_counters(run_id),
                             'device_stats': self._metrics_diff(stats_start),
                             'timing': self.store.timing_summary(run_id)})
@@ -623,6 +626,7 @@ class Runner:
         summary.update({
             'status': 'blocked_error', 'run_status': 'blocked_error', 'stop_code': stop_code,
             'stop_detail': detail[:500], 'wall_ms': wall_ms,
+            'entry_mode': self.entry, 'sort_mode': ctx.get('sort_mode', 'default'),
             'scan_id': scan_id, 'scan_status': scan_status,
             'l1_complete': False, 'l1_status': 'blocked_error',
             'items': ctx.get('items_processed', []),
