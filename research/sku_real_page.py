@@ -27,6 +27,7 @@ from difflib import SequenceMatcher
 from io import BytesIO
 
 import panel_ocr
+import human
 from ocr import compact
 from ui import AccessBlocked
 
@@ -257,14 +258,14 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
         self.entry_method = method
         self._check_context()
         self.device.tap(center[0], center[1])
-        time.sleep(1.3)
+        human.pause(1.0, 1.7)
         res = self.device.capture_ocr()
         self._last_res = res
         err = layout_error(res)
         if err:
             raise ValueError(err)
         if not self._panel_visible(res):
-            time.sleep(0.8)
+            human.pause(0.6, 1.1)
             res = self.device.capture_ocr()
             self._last_res = res
             if not self._panel_visible(res):
@@ -316,7 +317,7 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
                 self._top_dim = headers[0]['dim']
                 return res
             if loading:
-                time.sleep(0.4)
+                human.pause(0.3, 0.6)
                 res = None
                 continue
             sig = tuple((compact(getattr(ln, 'text', '')), ln.x, ln.y) for ln in (res.lines or []))
@@ -324,7 +325,7 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
                 return res
             prev_sig = sig
             self.device.swipe(*SCROLL_UP)
-            time.sleep(0.42)
+            human.pause(0.35, 0.75)
             res = None
         return self._last_res
 
@@ -341,12 +342,12 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
                 break
         if toggle is not None:
             self.device.tap(toggle.cx, toggle.cy)
-            time.sleep(1.0)
+            human.pause(0.8, 1.4)
             res = self.device.capture_ocr()
             self._last_res = res
             self._inv_meta['list_mode_toggle'] = {'x': toggle.cx, 'y': toggle.cy,
                                                   'from': compact(toggle.text)}
-            time.sleep(0.2)
+            human.pause(0.15, 0.35)
         joined = _joined(getattr(res, 'lines', None) or [])
         self._list_mode = bool('大图' in joined)
         return res
@@ -741,7 +742,7 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
                     break
                 prev_sig = screen_sig
                 self.device.swipe(*step)
-                time.sleep(0.5)
+                human.pause(0.4, 0.85)
                 res = None
             cur_group = g_here
             missing: dict[str, list[int]] = {}
@@ -883,7 +884,10 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
         )
 
     def wait_refresh(self, timeout: float = 5.0) -> None:
-        time.sleep(0.12)
+        if human.scale() > 0:
+            human.pause(0.15, 0.35)
+        else:
+            time.sleep(0.12)
 
     def _quantity_one(self, image, width: int, height: int) -> int | None:
         if image is None:
@@ -1225,7 +1229,7 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
             if err:
                 raise ValueError(err)
             if self._loading(res):
-                time.sleep(0.4)
+                human.pause(0.3, 0.6)
                 res = None
                 continue
             self._check_context()
@@ -1305,7 +1309,7 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
                 self.device.swipe(*SCROLL_DOWN)
             else:
                 self.device.swipe(*SCROLL_UP)
-            time.sleep(0.5)
+            human.pause(0.4, 0.85)
             sig = tuple((c['dim'], util.norm_label(c.get('label', '')), c['center'])
                         for c in cells)
             res = None
@@ -1326,7 +1330,7 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
         self._check_context()
         self.device.tap(cx, cy)
         self._select_count += 1
-        time.sleep(0.45)
+        human.pause(0.35, 0.75)
         self._pending_select = (dim, canon_label)
         self._initial_pending = False
         self._refresh_confirmed = False
@@ -1342,7 +1346,7 @@ class RealPageSkuAdapter(sku.SkuPanelAdapter):
     def close_panel(self) -> None:
         if self.opened:
             self.device.back()
-            time.sleep(0.6)
+            human.pause(0.45, 0.90)
             self.opened = False
             self._last_res = None
 

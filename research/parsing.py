@@ -34,7 +34,7 @@ PROMO_RE = re.compile(
     r'本店|本周|近\d+天|近半年|近一年|近30天|小时|天内|元起|元无门槛|两件|多件|更优惠|任选|组合装|搭配|'
     r'部分品|官方立.|立[减臧滅]|热钅肖|钅肖|近期热|送运|运.{0,2}险|全网低价|低价', re.I)
 TITLE_HINT_RE = re.compile(
-    r'龙牙|dragon\s*tooth|helikon|he[l1i]+k[o0]n|赫利[肯啃]|爱默生|emerson|突鹰|马格南|magnum|卡伦西亚|carinthia|'
+    r'龙牙|鹰爪|dragon\s*tooth|helikon|he[l1i]+k[o0]n|赫利[肯啃]|爱默生|emerson|突鹰|马格南|magnum|卡伦西亚|carinthia|'
     r'kidon|5\.11|探路者|凯乐石|始祖鸟|北面|哥伦比亚|骆驼|迪卡侬|狼爪|三夫|salewa|toread|kailas|'
     r'衣|裤|衫|裙|鞋|靴|包|袋|帽|手套|袜|腰带|围巾|面罩|护具|背心|内衣|打底|马甲|外套|夹克|羽绒|棉服|棉衣|'
     r'卫衣|T恤|POLO|衬衫|西[服装]|大衣|风衣|头灯|水壶|水杯|手电|帐篷|睡袋|眼镜|墨镜|毛巾|'
@@ -187,7 +187,7 @@ def list_geometry(lines, height: int = 2400) -> tuple[int, int]:
         if ln.cy > 1100:
             continue
         c = _sort_line_text(ln.text)
-        if any(w in c for w in SORT_WORDS) and len(c) <= 12:
+        if any(w in c for w in SORT_WORDS) and len(c) <= 24:
             sort_bottom = max(sort_bottom, ln.y2)
     top = (sort_bottom + 80) if sort_bottom else 880
     nav_top = 0

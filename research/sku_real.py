@@ -17,6 +17,7 @@ import re
 import time
 from io import BytesIO
 
+import human
 from . import parsing, sku, util
 
 SPEC_ENTRY_RE = re.compile(r'^(?:选择规格|选择颜色|选择尺码|已选(?:\s*[:：]|\s)\S.*)$')
@@ -286,7 +287,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
         self.entry_method = method
         self._check_context()
         self.device.tap(center[0], center[1])
-        time.sleep(1.2)
+        human.pause(0.95, 1.55)
         res = self.device.capture_ocr()
         self._last_res = res
         err = layout_error(res)
@@ -331,7 +332,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
                 self._at_panel_top = True
                 return
             if loading:
-                time.sleep(0.4)
+                human.pause(0.3, 0.6)
                 res = None
                 continue
             sig = res.signature()
@@ -340,7 +341,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
                 return
             prev = sig
             self.device.swipe(*SCROLL_UP)
-            time.sleep(0.5)
+            human.pause(0.35, 0.75)
             res = None
 
     def inventory(self) -> sku.Inventory:
@@ -401,7 +402,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
                 break
             prev_sig = sig
             self.device.swipe(*SCROLL_DOWN)
-            time.sleep(0.5)
+            human.pause(0.35, 0.75)
             res = None
         self._at_panel_top = False
         out_dims: list[sku.SpecDimension] = []
@@ -423,7 +424,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
                                   'layout': LAYOUT_PROFILE['name']})
 
     def wait_refresh(self, timeout: float = 5.0) -> None:
-        time.sleep(0.15)
+        human.pause(0.15, 0.35)
 
     def _quantity_one(self, image, width: int, height: int) -> int | None:
         if image is None:
@@ -704,7 +705,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
                 raise ValueError(err)
             if self._loading(res):
                 # 加载中不点击任何选项，等待后重试
-                time.sleep(0.4)
+                human.pause(0.3, 0.6)
                 need_capture = True
                 res = None
                 continue
@@ -713,7 +714,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
             if found is not None:
                 break
             self.device.swipe(*(SCROLL_DOWN if attempt % 2 == 0 else SCROLL_UP))
-            time.sleep(0.5)
+            human.pause(0.35, 0.75)
             need_capture = True
             res = None
         if found is None or res is None:
@@ -727,7 +728,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
         pre_sig = _region_sig(price_lines, stock_lines, promo_lines, action_lines)
         self._check_context()
         self.device.tap(cx, cy)
-        time.sleep(0.45)
+        human.pause(0.35, 0.75)
         self._pending_select = (dim, value)
         self._initial_pending = False
         self._refresh_confirmed = False
@@ -739,7 +740,7 @@ class RealSkuPanelAdapter(sku.SkuPanelAdapter):
     def close_panel(self) -> None:
         if self.opened:
             self.device.back()
-            time.sleep(0.5)
+            human.pause(0.4, 0.85)
             self.opened = False
 
     def capture_region_png(self, kind: str):

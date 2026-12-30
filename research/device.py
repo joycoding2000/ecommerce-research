@@ -345,9 +345,9 @@ class SafetyGate:
         return self._invoke('swipe', *args, **kwargs)
 
     def drag_scroll(self, *args, **kwargs):
-        """列表逐屏稳定滚动（drag-hold-release，抬手前停顿消除惯性）；设备不支持时退回 swipe。"""
+        """列表逐屏拟人滑动（斜向 input swipe）；设备不支持时退回 swipe。"""
         if not hasattr(self.device, 'drag_scroll'):
-            return self._invoke('swipe', 540, 1900, 540, 800, 420)
+            return self._invoke('swipe', 540, 1920, 540, 680, 470)
         return self._invoke('drag_scroll', *args, **kwargs)
 
     def back(self):
@@ -504,12 +504,14 @@ class AdbDevice:
         self.counters['capture_ocr'] += 1
         self.counters['screencap'] += 1
         self.counters['fast_capture'] = self.counters.get('fast_capture', 0) + 1
-        cw, ch = 1080, 1960
+        top = 240
+        cw, ch = 1080, 2020
+        full_w, full_h = 1080, 2400
         profile_ok = False
         gz = b''
         if getattr(self, 'width', 1080) == 1080 and getattr(self, 'height', 2400) == 2400:
             gz = self._run(['exec-out',
-                            'screencap | dd bs=4320 skip=300 count=1960 2>/dev/null | gzip -1'],
+                            'screencap | dd bs=4320 skip=240 count=2020 2>/dev/null | gzip -1'],
                            timeout=20)
             if gz:
                 try:
@@ -530,9 +532,10 @@ class AdbDevice:
             w, h, fmt = struct.unpack('<III', raw[:12])
             if not (0 < w <= 4096 and 0 < h <= 8192 and fmt == 1 and len(raw) >= 16 + w * h * 4):
                 raise ValueError(f'未知截图格式或尺寸（w={w}, h={h}, fmt={fmt}）')
-            top = max(0, min(int(round(h * 300 / 2400.0)), h - 160))
+            top = max(0, min(int(round(h * 240 / 2400.0)), h - 160))
             bottom = max(top + 160, min(int(round(h * 2260 / 2400.0)), h))
             cw, ch = w, bottom - top
+            full_w, full_h = w, h
             try:
                 from PIL import Image
             except Exception:
@@ -558,6 +561,15 @@ class AdbDevice:
                 os.remove(path)
             except OSError:
                 pass
+        # 还原裁剪带在整屏中的绝对纵坐标，确保列表点卡 tap_y、锚点比对与整屏截屏一致
+        if top > 0:
+            for ln in (res.lines or []):
+                ln.y += top
+                for w_item in (getattr(ln, 'words', None) or []):
+                    if isinstance(w_item, dict) and 'y' in w_item:
+                        w_item['y'] = int(w_item['y']) + top
+        res.width = full_w
+        res.height = full_h
         res.image_png = b''
         joined = ''.join(compact(ln.text) for ln in res.lines)
         m = BLOCK_RE.search(joined)
@@ -625,7 +637,7 @@ class AdbDevice:
             return False
         self.tap(x, y)
         self.counters['gallery_tap'] += 1
-        time.sleep(0.9)
+        human.pause(0.7, 1.2)
         return True
 
     def wait_detail_ui(self, timeout: float = 22.0, *, skip_initial_act_check: bool = False) -> UI | None:
@@ -689,9 +701,9 @@ class AdbDevice:
         ocr_lines: list[str] = []
         swiped = 0
         for _ in range(max(1, int(max_swipes))):
-            self.swipe(540, 1900, 540, 900, 450)
+            self.swipe(540, 1900, 540, 900, 460)
             swiped += 1
-            time.sleep(0.45)
+            human.pause(0.45, 0.95)
             try:
                 res = self.capture_ocr()
                 ocr_lines.extend(compact(ln.text) for ln in (res.lines or []) if compact(ln.text))
@@ -708,8 +720,8 @@ class AdbDevice:
             except Exception:
                 pass
         for _ in range(swiped):
-            self.swipe(540, 900, 540, 1900, 400)
-            time.sleep(0.3)
+            self.swipe(540, 900, 540, 1900, 440)
+            human.pause(0.30, 0.70)
         extras = parsing.parse_detail_scroll_extras(ui_words, ocr_lines)
         extras['screens'] = swiped
         extras['ocr_line_count'] = len(ocr_lines)
@@ -729,9 +741,10 @@ class AdbDevice:
 
     def start_url(self, url: str) -> None:
         self.counters['start_url'] += 1
+        human.pause(0.4, 0.9)
         self._text(['shell', 'am', 'start', '-a', 'android.intent.action.VIEW',
                     '-d', url, '-p', TAOBAO_PACKAGE])
-        time.sleep(0.4)
+        human.pause(0.4, 0.85)
 
     def tap(self, x: int, y: int) -> None:
         """拟人点击：落指前停顿 + ±5px 坐标抖动 + 抬手后短停顿；SCALE=0 时零抖动/零等待。"""
@@ -742,60 +755,40 @@ class AdbDevice:
             x, y = human.jitter(x, y, 5)
         self._text(['shell', 'input', 'tap', str(int(x)), str(int(y))])
         if humanized:
-            human.pause(0.2, 0.5)
-        time.sleep(0.35)
+            human.pause(0.25, 0.60)
 
-    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: int = 420) -> None:
-        """拟人滑动：起点/终点/时长微小随机抖动 + 滑前滑后停顿；SCALE=0 时零抖动/零等待。"""
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: int = 470) -> None:
+        """拟人滑动：独立起止点微斜弧度与时长抖动 + 滑前滑后停顿；SCALE=0 时零抖动/零等待。"""
         self.counters['swipe'] += 1
         humanized = human.scale() > 0
         if humanized:
             x1, y1, x2, y2, duration = human.swipe_params(x1, y1, x2, y2, duration)
-            human.pause(0.3, 0.8)
+            human.pause(0.25, 0.70)
         self._text(['shell', 'input', 'swipe', str(int(x1)), str(int(y1)),
                     str(int(x2)), str(int(y2)), str(int(duration))])
         if humanized:
-            human.pause(0.35, 0.8)
-        time.sleep(0.5)
+            human.pause(0.35, 0.80)
 
-    def drag_scroll(self, x: int = 540, y1: int = 1900, y2: int = 800,
-                    hold_seconds: float = 0.15) -> None:
-        """列表逐屏稳定滚动：单次 shell 内 motionevent DOWN→MOVE×3→停顿→UP。
+    def drag_scroll(self, x: int = 540, y1: int = 1920, y2: int = 680,
+                    hold_seconds: float = 0.15, duration: int = 470) -> None:
+        """列表逐屏拟人滑动：统一走斜向拟人 input swipe + 滑后自然惯性静置（完全淘汰 motionevent）。
 
-        抬手前停顿使抬手速度为零，不产生惯性 fling：手势结束后的页面位置即为最终静止位置
-        （实测抬手后立即两次 OCR 结果一致），无需再等固定 fling 静置；滚动位移=手指位移，
-        便于保证相邻屏重叠连续性。只发送普通触摸滑动，不点击任何元素。
-        SCALE>0 时起止点/时长带微小随机抖动并加入自然短停顿；SCALE=0 时零抖动/零等待。
+        保留方法名兼容测试与调用方；ECOM_HUMAN_SCALE=0 时零抖动/零额外等待，
+        SCALE>0 时起止点独立抖动带自然拇指微斜弧度，滑后合计约 0.9–1.6s 让惯性自然静止。
         """
-        self.counters['swipe'] += 1
         self.counters['drag_scroll'] = self.counters.get('drag_scroll', 0) + 1
-        humanized = human.scale() > 0
-        duration = 420
-        if humanized:
-            x, y1, x2, y2, duration = human.swipe_params(x, y1, x, y2, duration)
-            x1 = x2 = x
-            human.pause(0.25, 0.6)
-        x, y1, y2 = int(x), int(y1), int(y2)
-        mids = [int(round(y1 + (y2 - y1) * k / 3.0)) for k in (1, 2)]
-        cmd = '; '.join([
-            f'input motionevent DOWN {x} {y1}',
-            f'input motionevent MOVE {x} {mids[0]}',
-            f'input motionevent MOVE {x} {mids[1]}',
-            f'input motionevent MOVE {x} {y2}',
-            f'sleep {max(0.05, float(hold_seconds)):.2f}',
-            f'input motionevent UP {x} {y2}',
-        ])
-        self._text(['shell', cmd], timeout=25)
-        if humanized:
-            human.pause(0.3, 0.7)
-        time.sleep(0.05)
+        self.swipe(x, y1, x, y2, duration=duration)
+        if human.scale() > 0:
+            human.pause(0.55, 0.85)
 
     def back(self) -> None:
-        """拟人返回：返回前加入自然随机短停顿；SCALE=0 时零等待。"""
+        """拟人返回：返回前后加入自然随机短停顿；SCALE=0 时零等待。"""
         self.counters['back'] += 1
-        human.pause(0.35, 0.9)
+        if human.scale() > 0:
+            human.pause(0.35, 0.90)
         self._text(['shell', 'input', 'keyevent', '4'])
-        time.sleep(0.4)
+        if human.scale() > 0:
+            human.pause(0.35, 0.75)
 
     def capture_region_png(self, kind: str, bounds) -> bytes:
         if not bounds or len(bounds) != 4:

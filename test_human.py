@@ -25,9 +25,11 @@ class TestHumanize(unittest.TestCase):
             self.assertTrue(95 <= x <= 105 and 195 <= y <= 205)
         for _ in range(50):
             ax, ay, bx, by, d = human.swipe_params(540, 1900, 540, 800, 400)
-            self.assertTrue(534 <= ax <= 546 and 534 <= bx <= 546)
+            self.assertTrue(520 <= ax <= 560)
+            self.assertTrue(15 <= abs(bx - ax) <= 35)
+            self.assertNotEqual(ax, bx)  # 竖向滑动带独立微斜拇指弧度，不再强制 x1 == x2
+            self.assertTrue(1880 <= ay <= 1920 and 780 <= by <= 820)
             self.assertTrue(340 <= d <= 520)
-            self.assertEqual(ax, bx)  # 竖直滑动只做整体横移抖动，不改变轨迹方向
 
     def test_pause_zero_scale_returns_immediately(self):
         os.environ['ECOM_HUMAN_SCALE'] = '0'
