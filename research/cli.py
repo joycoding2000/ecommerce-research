@@ -362,6 +362,44 @@ def cmd_export(args) -> int:
         store.close()
 
 
+def cmd_list_summary(args) -> int:
+    """只读多店列表确定性汇总导出（JSON + Markdown，不写输入库）。"""
+    from . import list_summary
+    summary = list_summary.build_summary(
+        list(args.db or []),
+        focus_brand=args.brand or None,
+        top_n=int(args.top),
+    )
+    written = list_summary.write_outputs(
+        summary,
+        out_json=args.out_json or None,
+        out_md=args.out_md or None,
+    )
+    if not args.out_json and not args.out_md:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+    payload = {
+        'ok': True,
+        'schema': summary['schema'],
+        'databases': [
+            {
+                'path': d['meta']['path'],
+                'sha256': d['meta']['sha256'],
+                'integrity_check': d['meta']['integrity_check'],
+                'shop_name': d['meta']['shop_name'],
+                'screens': d['meta']['screens'],
+                'end_marker': d['meta']['end_marker'],
+                'raw_cards': d['meta']['raw_cards'],
+                'products_detail_count': d['meta']['products_detail_count'],
+            }
+            for d in summary['databases']
+        ],
+        'written': written,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='python -m research', description='M0.2-A L1/L2 核心采集 CLI（独立新库）')
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -446,6 +484,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('--out-json', default='')
     s.add_argument('--include-unverified', action='store_true')
     s.set_defaults(func=cmd_export)
+
+    s = sub.add_parser('list-summary', help='只读多店列表确定性汇总导出（品牌/价带/品类/分口径销量梯队/Top-N，JSON+Markdown）')
+    s.add_argument('--db', action='append', required=True,
+                   help='输入只读 SQLite 路径（可重复 --db 汇总多店）')
+    s.add_argument('--out-json', default='')
+    s.add_argument('--out-md', default='')
+    s.add_argument('--brand', default='',
+                   help='关注品牌（如 helikon，兼容 Helikon/赫利肯；缺省取店铺目标品牌）')
+    s.add_argument('--top', type=int, default=15)
+    s.set_defaults(func=cmd_list_summary)
 
     s = sub.add_parser('summary', help='输出一轮调查的 JSON 汇总（仅 verified + valid）')
     s.add_argument('--db', default=DEFAULT_DB)

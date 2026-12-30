@@ -597,6 +597,128 @@ def sales_scope_for(raw: str) -> str:
     return 'unknown_label' if text else ''
 
 
+# ---------------------------------------------------------------------------
+# 列表 OCR 规范化与销量口径隔离（确定性纯函数；只产出派生字段，不覆写原始字段）
+# ---------------------------------------------------------------------------
+# 规则仅收录在实库样本（#205 龙牙 / #207 战术老王 / #203 鹰爪列表库）中确证的噪声：
+# 1) 英文/品牌混淆：HeIikon / He1ikon / helikon / HE凵KON 等 -> Helikon；
+# 2) 中文偏旁拆字：Windows OCR 把“销”拆成“钅肖”、“恤”拆成“忄血”；
+# 3) 截断/未知文本一律保留原样，不猜测补字；排序栏“钅肖量”已由既有排序定位逻辑处理。
+HELIKON_OCR_RE = re.compile(r'he[l1i|凵]+kon', re.I)
+LIST_OCR_REPLACEMENTS = (
+    ('钅肖', '销'),
+    ('忄血', '恤'),
+)
+LIST_SALES_SCOPES = (
+    ('全网热销', 'platform_hot'),
+    ('热销', 'platform_hot'),
+    ('已售', 'sold'),
+    ('已卖', 'sold'),
+    ('月销', 'sold'),
+    ('销量', 'sold'),
+    ('人付款', 'sold'),
+)
+LIST_SALES_AMOUNT_RE = re.compile(
+    r'(?:' + '|'.join(re.escape(w) for w, _ in LIST_SALES_SCOPES) + r')'
+    r'\s*[:：]?\s*(?P<num>[0-9]+(?:\.[0-9]+)?)\s*(?P<unit>万|w|W)?\s*(?P<plus>[+＋])?'
+)
+SALES_TIER_ORDER = ('0', '1-9', '10-49', '50-99', '100+', 'unknown')
+
+
+def normalize_list_ocr_text(text: Any) -> str:
+    """列表 OCR 文本确定性规范化（纯函数；不改写调用方原始字段）。"""
+    s = '' if text is None else str(text)
+    if not s:
+        return ''
+    out = HELIKON_OCR_RE.sub('Helikon', s)
+    for bad, good in LIST_OCR_REPLACEMENTS:
+        out = out.replace(bad, good)
+    return out
+
+
+def count_list_ocr_noise(text: Any) -> dict[str, int]:
+    """统计原始列表文本中已确证 OCR 噪声命中次数（只计数，不改文本）。"""
+    s = '' if text is None else str(text)
+    helikon = sum(1 for m in HELIKON_OCR_RE.finditer(s) if m.group(0) != 'Helikon')
+    return {
+        'helikon_variant': helikon,
+        'split_xiao': s.count('钅肖'),
+        'split_xu': s.count('忄血'),
+    }
+
+
+def normalize_list_rank(rank_raw: Any) -> str:
+    """规范化列表榜单标签（如“本店抓绒衣热钅肖第1名”->“本店抓绒衣热销第1名”）。"""
+    return normalize_list_ocr_text(rank_raw)
+
+
+def list_sales_tier(amount: float | int | None) -> str:
+    """将可见销量数值归入展示梯队；无法解析记为 unknown。"""
+    if amount is None:
+        return 'unknown'
+    try:
+        val = float(amount)
+    except (TypeError, ValueError):
+        return 'unknown'
+    if val <= 0:
+        return '0'
+    if val < 10:
+        return '1-9'
+    if val < 50:
+        return '10-49'
+    if val < 100:
+        return '50-99'
+    return '100+'
+
+
+def parse_list_sales(raw: Any) -> dict[str, Any]:
+    """列表可见销量口径隔离解析（纯函数，绝不混算 `已售` 与 `全网热销`，不推算 GMV/成交额）。
+
+    - scope: sold(已售/已卖/月销/销量/人付款) | platform_hot(全网热销/热销) | unknown；
+    - amount: 可见数值（万/w 折算为数值；带“+”仅表示页面截断下限，is_lower_bound=True）；
+    - tier: 0 / 1-9 / 10-49 / 50-99 / 100+ / unknown；未知或无法解析一律 unknown。
+    """
+    original = '' if raw is None else str(raw)
+    text = util.compact(normalize_list_ocr_text(original))
+    base = {
+        'raw': original,
+        'normalized': text,
+        'scope': 'unknown',
+        'scope_label': 'unknown',
+        'keyword': '',
+        'amount_text': '',
+        'amount': None,
+        'is_lower_bound': False,
+        'tier': 'unknown',
+    }
+    if not text:
+        return base
+    for word, scope in LIST_SALES_SCOPES:
+        if word in text:
+            base['scope'] = scope
+            base['keyword'] = word
+            base['scope_label'] = '已售' if scope == 'sold' else '全网热销'
+            break
+    if base['scope'] == 'unknown':
+        return base
+    m = LIST_SALES_AMOUNT_RE.search(text)
+    if not m:
+        return base
+    unit = m.group('unit') or ''
+    try:
+        num = float(m.group('num'))
+    except (TypeError, ValueError):
+        return base
+    scale = 10000 if unit in ('万', 'w', 'W') else 1
+    val = num * scale
+    amount = int(val) if float(val).is_integer() else val
+    base['amount'] = amount
+    base['amount_text'] = f"{m.group('num')}{unit}{'+' if (m.group('plus') or '') else ''}"
+    base['is_lower_bound'] = bool(m.group('plus'))
+    base['tier'] = list_sales_tier(amount)
+    return base
+
+
 def _price_node_lines(node) -> list[str]:
     if isinstance(node, dict):
         vals = [node.get('raw_text'), node.get('text'), node.get('raw_desc'), node.get('desc')]
